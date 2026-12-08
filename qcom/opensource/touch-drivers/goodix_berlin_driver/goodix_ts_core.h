@@ -295,6 +295,7 @@ struct goodix_ts_board_data {
 	unsigned int  irq_flags;
 
 	unsigned int swap_axis;
+	unsigned int resolution_factor;
 	unsigned int panel_max_x;
 	unsigned int panel_max_y;
 	unsigned int panel_max_w; /*major and minor*/

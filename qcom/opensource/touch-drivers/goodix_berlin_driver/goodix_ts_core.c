@@ -980,6 +980,16 @@ static int goodix_parse_dt_resolution(struct device_node *node,
 		return ret;
 	}
 
+	/* Finger coordinates are 16-bit values on the wire. */
+	board_data->resolution_factor = 1;
+	if (of_device_is_compatible(node, "xiaomi,manet-spi")) {
+		ret = of_property_read_u32(node, "goodix,super-resolution-factor",
+					   &board_data->resolution_factor);
+		if (ret || !board_data->resolution_factor ||
+		    board_data->resolution_factor > UINT_MAX / U16_MAX)
+			return -EINVAL;
+	}
+
 	board_data->invert_xy = of_property_read_bool(node,
 					"invert_xy");
 	if (board_data->invert_xy) {
@@ -1178,7 +1188,7 @@ static void goodix_ts_report_pen(struct input_dev *dev,
 
 static void goodix_ts_report_finger(struct input_dev *dev,
 		struct goodix_touch_data *touch_data,
-		bool invert_xy)
+		const struct goodix_ts_board_data *board_data)
 {
 	unsigned int touch_num = touch_data->touch_num;
 	int i;
@@ -1192,16 +1202,16 @@ static void goodix_ts_report_finger(struct input_dev *dev,
 				touch_data->coords[i].y,
 				touch_data->coords[i].w);
 
-			if (invert_xy)
+			if (board_data->invert_xy)
 				swap(touch_data->coords[i].x,
 						touch_data->coords[i].y);
 
 			input_mt_slot(dev, i);
 			input_mt_report_slot_state(dev, MT_TOOL_FINGER, true);
 			input_report_abs(dev, ABS_MT_POSITION_X,
-					touch_data->coords[i].x);
+					touch_data->coords[i].x * board_data->resolution_factor);
 			input_report_abs(dev, ABS_MT_POSITION_Y,
-					touch_data->coords[i].y);
+					touch_data->coords[i].y * board_data->resolution_factor);
 			input_report_abs(dev, ABS_MT_TOUCH_MAJOR,
 					touch_data->coords[i].w);
 		} else {
@@ -1278,7 +1288,7 @@ static irqreturn_t goodix_ts_threadirq_func(int irq, void *data)
 			/* report touch */
 			goodix_ts_report_finger(core_data->input_dev,
 					&ts_event->touch_data,
-					core_data->board_data.invert_xy);
+					&core_data->board_data);
 		}
 		if (core_data->board_data.pen_enable &&
 				ts_event->event_type == EVENT_PEN) {
