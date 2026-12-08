@@ -13,7 +13,9 @@ ifeq ($(TOUCH_DLKM_ENABLE),  true)
        BOARD_COMMON_DIR ?= device/qcom/common
        
        LOCAL_PATH := $(call my-dir)
-       ifeq ($(TARGET_BOARD_PLATFORM), pineapple)
+       ifeq ($(TARGET_DEVICE), manet)
+              LOCAL_MODULE_DDK_BUILD := false
+       else ifeq ($(TARGET_BOARD_PLATFORM), pineapple)
               LOCAL_MODULE_DDK_BUILD := true
        endif
 
@@ -62,6 +64,9 @@ ifeq ($(TOUCH_DLKM_ENABLE),  true)
        KBUILD_OPTIONS += MODNAME=touch_dlkm
        KBUILD_OPTIONS += BOARD_PLATFORM=$(TARGET_BOARD_PLATFORM)
        KBUILD_OPTIONS += $(TOUCH_SELECT)
+       ifeq ($(TARGET_DEVICE), manet)
+              KBUILD_OPTIONS += CONFIG_TARGET_PRODUCT_MANET=y
+       endif
 
        ###########################################################
 
@@ -134,6 +139,16 @@ else ifeq ($(TARGET_BOARD_PLATFORM), kona)
        LOCAL_MODULE_PATH         := $(KERNEL_MODULES_OUT)
        include $(DLKM_DIR)/Build_external_kernelmodule.mk
        ###########################################################
+
+else ifeq ($(TARGET_DEVICE), manet)
+
+       include $(CLEAR_VARS)
+       LOCAL_SRC_FILES   := $(wildcard $(LOCAL_PATH)/**/*) $(wildcard $(LOCAL_PATH)/*)
+       LOCAL_MODULE              := goodix_core.ko
+       LOCAL_MODULE_KBUILD_NAME  := goodix_core.ko
+       LOCAL_MODULE_TAGS         := optional
+       LOCAL_MODULE_PATH         := $(KERNEL_MODULES_OUT)
+       include $(DLKM_DIR)/Build_external_kernelmodule.mk
 
 else ifeq ($(TARGET_BOARD_PLATFORM), pineapple)
 

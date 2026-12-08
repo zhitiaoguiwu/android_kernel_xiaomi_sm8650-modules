@@ -14,6 +14,8 @@ ifeq ($(TOUCH_DLKM_ENABLE),  true)
                         $(KERNEL_MODULES_OUT)/raydium_ts.ko
         else ifeq ($(TARGET_BOARD_PLATFORM), kona)
                 PRODUCT_PACKAGES += $(KERNEL_MODULES_OUT)/focaltech_fts.ko
+        else ifeq ($(TARGET_DEVICE), manet)
+                PRODUCT_PACKAGES += $(KERNEL_MODULES_OUT)/goodix_core.ko
         else ifeq ($(TARGET_BOARD_PLATFORM), pineapple)
                 PRODUCT_PACKAGES += $(KERNEL_MODULES_OUT)/nt36xxx-i2c.ko \
                         $(KERNEL_MODULES_OUT)/goodix_ts.ko \
