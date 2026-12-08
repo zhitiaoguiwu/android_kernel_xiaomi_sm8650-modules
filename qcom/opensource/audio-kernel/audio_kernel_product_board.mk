@@ -18,6 +18,9 @@ PRODUCT_PACKAGES += $(KERNEL_MODULES_OUT)/q6_notifier_dlkm.ko\
 	$(KERNEL_MODULES_OUT)/wcd9xxx_dlkm.ko \
 	$(KERNEL_MODULES_OUT)/stub_dlkm.ko \
 	$(KERNEL_MODULES_OUT)/machine_dlkm.ko
+ifeq ($(TARGET_DEVICE),manet)
+PRODUCT_PACKAGES += $(KERNEL_MODULES_OUT)/cs35l43_dlkm.ko
+endif
 ifneq (,$(call is-board-platform-in-list2,volcano))
 PRODUCT_PACKAGES += $(KERNEL_MODULES_OUT)/lpass_bt_swr_dlkm.ko
 endif

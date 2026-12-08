@@ -45,7 +45,12 @@ ifneq ($(findstring opensource,$(LOCAL_PATH)),)
 	AUDIO_BLD_DIR := $(abspath .)/vendor/qcom/opensource/audio-kernel
 endif # opensource
 
+ifeq ($(TARGET_DEVICE),manet)
+# The Pineapple DDK targets do not include the Manet amplifier.
+LOCAL_MODULE_DDK_BUILD := false
+else
 include $(AUDIO_BLD_DIR)/EnableBazel.mk
+endif
 DLKM_DIR := $(TOP)/device/qcom/common/dlkm
 
 
@@ -484,6 +489,17 @@ include $(CLEAR_VARS)
 LOCAL_SRC_FILES           := $(AUDIO_SRC_FILES)
 LOCAL_MODULE              := wcd9378_slave_dlkm.ko
 LOCAL_MODULE_KBUILD_NAME  := asoc/codecs/wcd9378/wcd9378_slave_dlkm.ko
+LOCAL_MODULE_TAGS         := optional
+LOCAL_MODULE_DEBUG_ENABLE := true
+LOCAL_MODULE_PATH         := $(KERNEL_MODULES_OUT)
+include $(DLKM_DIR)/Build_external_kernelmodule.mk
+endif
+###########################################################
+ifeq ($(TARGET_DEVICE),manet)
+include $(CLEAR_VARS)
+LOCAL_SRC_FILES           := $(AUDIO_SRC_FILES)
+LOCAL_MODULE              := cs35l43_dlkm.ko
+LOCAL_MODULE_KBUILD_NAME  := asoc/codecs/cs35l43/cs35l43_dlkm.ko
 LOCAL_MODULE_TAGS         := optional
 LOCAL_MODULE_DEBUG_ENABLE := true
 LOCAL_MODULE_PATH         := $(KERNEL_MODULES_OUT)
