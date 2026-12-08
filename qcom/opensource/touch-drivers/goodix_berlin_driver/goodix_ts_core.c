@@ -20,6 +20,7 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/soc/qcom/panel_event_notifier.h>
 
 #if LINUX_VERSION_CODE > KERNEL_VERSION(2, 6, 38)
@@ -1053,7 +1054,7 @@ static int goodix_parse_dt(struct device_node *node,
 	r = of_get_named_gpio(node, "goodix,reset-gpio", 0);
 	if (r < 0) {
 		ts_err("invalid reset-gpio in dt: %d", r);
-		return -EINVAL;
+		return r;
 	}
 	ts_info("get reset-gpio[%d] from dt", r);
 	board_data->reset_gpio = r;
@@ -1061,7 +1062,7 @@ static int goodix_parse_dt(struct device_node *node,
 	r = of_get_named_gpio(node, "goodix,irq-gpio", 0);
 	if (r < 0) {
 		ts_err("invalid irq-gpio in dt: %d", r);
-		return -EINVAL;
+		return r;
 	}
 	ts_info("get irq-gpio[%d] from dt", r);
 	board_data->irq_gpio = r;
@@ -2468,6 +2469,19 @@ static void goodix_ts_fill_qts_vendor_data(struct qts_vendor_data *qts_vendor_da
 	qts_vendor_data->qts_vendor_ops.irq_handler = goodix_irq_handler;
 }
 
+#ifndef CONFIG_ARCH_QTI_VM
+static void goodix_manet_release_pins(void *data)
+{
+	struct pinctrl *pins = data;
+	struct pinctrl_state *state;
+
+	state = pinctrl_lookup_state(pins, "pmx_ts_suspend");
+	if (!IS_ERR(state))
+		pinctrl_select_state(pins, state);
+	pinctrl_put(pins);
+}
+#endif
+
 /**
  * goodix_ts_probe - called by kernel when Goodix touch
  *  platform driver is added.
@@ -2525,7 +2539,6 @@ static int goodix_ts_probe(struct platform_device *pdev)
 		ret = goodix_parse_dt(node, &core_data->board_data);
 		if (ret) {
 			ts_err("failed parse device info form dts, %d", ret);
-			ret = -EINVAL;
 			goto err_out;
 		}
 #if defined(CONFIG_DRM)
@@ -2561,6 +2574,23 @@ static int goodix_ts_probe(struct platform_device *pdev)
 		goto err_out;
 	}
 
+#ifndef CONFIG_ARCH_QTI_VM
+	if (of_device_is_compatible(node, "xiaomi,manet-spi")) {
+		struct pinctrl *pins;
+
+		pins = pinctrl_get_select(bus_interface->dev, "pmx_ts_active");
+		if (IS_ERR(pins)) {
+			ret = dev_err_probe(&pdev->dev, PTR_ERR(pins),
+					    "failed to select active touch pins\n");
+			goto err_out;
+		}
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       goodix_manet_release_pins, pins);
+		if (ret)
+			goto err_out;
+	}
+#endif
+
 	ret = goodix_ts_power_init(core_data);
 	if (ret) {
 		ts_err("failed init power");
@@ -2585,6 +2615,7 @@ skip_to_power_gpio_setup:
 		ret = qts_client_register(qts_vendor_data);
 		if (ret) {
 			pr_err("qts client register failed, rc %d\n", ret);
+			goodix_ts_power_off(core_data);
 			goto err_out;
 		}
 		core_data->qts_en = qts_en;
