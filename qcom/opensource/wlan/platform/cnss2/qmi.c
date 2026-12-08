@@ -6,6 +6,9 @@
 
 #include <linux/module.h>
 #include <linux/soc/qcom/qmi.h>
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET)
+#include <linux/soc/qcom/xiaomi_hwid.h>
+#endif
 
 #include "bus.h"
 #include "debug.h"
@@ -725,9 +728,16 @@ static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 			if (plat_priv->chip_info.chip_id & CHIP_ID_GF_MASK)
 				snprintf(filename_tmp, filename_len,
 					 ELF_BDF_FILE_NAME_GF);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET) && IS_REACHABLE(CONFIG_MI_HARDWARE_ID)
+			else if (get_hw_country_version() == CountryGlobal)
+				strscpy(filename_tmp, "bd_n11ugl.elf", sizeof(filename_tmp));
+			else
+				strscpy(filename_tmp, "bd_n11u.elf", sizeof(filename_tmp));
+#else
 			else
 				snprintf(filename_tmp, filename_len,
 					 ELF_BDF_FILE_NAME);
+#endif
 		} else if (plat_priv->board_info.board_id < 0xFF) {
 			if (plat_priv->chip_info.chip_id & CHIP_ID_GF_MASK)
 				snprintf(filename_tmp, filename_len,
