@@ -1274,7 +1274,7 @@ int32_t msm_camera_fill_vreg_params(
 			if (j == num_vreg)
 				power_setting[i].seq_val = INVALID_VREG;
 			break;
-#ifdef CONFIG_TARGET_PRODUCT_HOUJI
+#if defined(CONFIG_TARGET_PRODUCT_HOUJI) || defined(CONFIG_TARGET_PRODUCT_MANET)
 		case SENSOR_BOB:
 		case SENSOR_BOB2:
 		case SENSOR_CUSTOM_REG3: {
@@ -2290,7 +2290,7 @@ int cam_sensor_core_power_up(struct cam_sensor_power_ctrl_t *ctrl,
 		case SENSOR_VAF_PWDM:
 		case SENSOR_CUSTOM_REG1:
 		case SENSOR_CUSTOM_REG2:
-#ifdef CONFIG_TARGET_PRODUCT_HOUJI
+#if defined(CONFIG_TARGET_PRODUCT_HOUJI) || defined(CONFIG_TARGET_PRODUCT_MANET)
 		case SENSOR_BOB:
 		case SENSOR_BOB2:
 		case SENSOR_CUSTOM_REG3:
@@ -2421,7 +2421,7 @@ power_up_failed:
 		case SENSOR_VAF_PWDM:
 		case SENSOR_CUSTOM_REG1:
 		case SENSOR_CUSTOM_REG2:
-#ifdef CONFIG_TARGET_PRODUCT_HOUJI
+#if defined(CONFIG_TARGET_PRODUCT_HOUJI) || defined(CONFIG_TARGET_PRODUCT_MANET)
 		case SENSOR_BOB:
 		case SENSOR_BOB2:
 		case SENSOR_CUSTOM_REG3:
@@ -2584,7 +2584,7 @@ int cam_sensor_util_power_down(struct cam_sensor_power_ctrl_t *ctrl,
 		case SENSOR_VAF_PWDM:
 		case SENSOR_CUSTOM_REG1:
 		case SENSOR_CUSTOM_REG2:
-#ifdef CONFIG_TARGET_PRODUCT_HOUJI
+#if defined(CONFIG_TARGET_PRODUCT_HOUJI) || defined(CONFIG_TARGET_PRODUCT_MANET)
 		case SENSOR_BOB:
 		case SENSOR_BOB2:
 		case SENSOR_CUSTOM_REG3:
