@@ -30,7 +30,6 @@
 #include <sound/jack.h>
 #include <sound/initval.h>
 #include <sound/tlv.h>
-#include "hwid.h"
 
 #include "wm_adsp.h"
 #include "cs35l43.h"
