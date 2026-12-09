@@ -1684,6 +1684,25 @@ static void qts_panel_notifier_callback(enum panel_event_notifier_tag tag,
 	pr_debug("Notification type:%d, early_trigger:%d\n",
 		notification->notif_type, notification->notif_data.early_trigger);
 
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+	/* Match the Xiaomi touch notifier phases, including entry into AOD. */
+	if (of_device_is_compatible(qts_data->dp, "xiaomi,manet-spi")) {
+		switch (notification->notif_type) {
+		case DRM_PANEL_EVENT_UNBLANK:
+			if (notification->notif_data.early_trigger)
+				qts_ts_resume(qts_data);
+			return;
+		case DRM_PANEL_EVENT_BLANK:
+		case DRM_PANEL_EVENT_BLANK_LP:
+			if (!notification->notif_data.early_trigger)
+				qts_ts_suspend(qts_data);
+			return;
+		default:
+			break;
+		}
+	}
+#endif
+
 	switch (notification->notif_type) {
 	case DRM_PANEL_EVENT_UNBLANK:
 		if (notification->notif_data.early_trigger) {
@@ -1804,6 +1823,11 @@ int qts_client_register(struct qts_vendor_data qts_vendor_data)
 	qts_data->schedule_suspend = qts_vendor_data.schedule_suspend;
 	qts_data->schedule_resume = qts_vendor_data.schedule_resume;
 	qts_data->suspended = true;
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+	/* Goodix powers on before registering. Do not skip the first blank. */
+	if (of_device_is_compatible(dp, "xiaomi,manet-spi"))
+		qts_data->suspended = false;
+#endif
 
 	qts_adjust_irq_flags(qts_vendor_data.irq_gpio_flags,
 		&qts_data->irq_gpio_flags, &qts_data->irq_accept_flags);
