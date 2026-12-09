@@ -30,6 +30,11 @@
 
 #include "goodix_ts_core.h"
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+#include <linux/sched/task.h>
+#include "xiaomi_touch.h"
+#endif
+
 #define GOODIX_DEFAULT_CFG_NAME		"goodix_cfg_group.cfg"
 #define GOOIDX_INPUT_PHYS			"goodix_ts/input0"
 
@@ -1187,14 +1192,96 @@ static void goodix_ts_report_pen(struct input_dev *dev,
 	mutex_unlock(&dev->mutex);
 }
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+static void goodix_manet_report_fod(struct goodix_ts_core *cd, bool pressed)
+{
+	struct input_dev *dev = cd->input_dev;
+
+	lockdep_assert_held(&dev->mutex);
+
+	if (!cd->fod_registered)
+		return;
+
+	/* Mode changes can clear sysfs between two pressed reports. */
+	if (pressed && update_fod_press_status(1))
+		pressed = false;
+	if (cd->fod_pressed == pressed)
+		return;
+
+	cd->fod_pressed = pressed;
+	input_report_key(dev, BTN_INFO, pressed);
+	if (!pressed) {
+		input_report_abs(dev, ABS_MT_WIDTH_MAJOR, 0);
+		input_report_abs(dev, ABS_MT_WIDTH_MINOR, 0);
+	}
+	input_sync(dev);
+	if (!pressed)
+		update_fod_press_status(0);
+}
+
+static void goodix_manet_register_fod(struct goodix_ts_core *cd)
+{
+	const struct goodix_ts_board_data *board = &cd->board_data;
+	unsigned int x_max = board->panel_max_x / board->resolution_factor;
+	unsigned int y_max = board->panel_max_y / board->resolution_factor;
+	hardware_param_t param = {};
+	int ret;
+
+	if (x_max >= U16_MAX || y_max >= U16_MAX || board->resolution_factor > U8_MAX) {
+		ts_err("Invalid Manet FOD panel dimensions");
+		return;
+	}
+
+	param.x_resolution = x_max + 1;
+	param.y_resolution = y_max + 1;
+	param.rx_num = cd->ic_info.parm.sen_num;
+	param.tx_num = cd->ic_info.parm.drv_num;
+	param.super_resolution_factor = board->resolution_factor;
+	ret = register_touch_panel(cd->bus->dev, 0, &param, NULL);
+	if (ret)
+		ts_err("Failed to register Xiaomi touch panel: %d", ret);
+	else
+		cd->fod_registered = true;
+}
+
+static void goodix_manet_unregister_fod(struct goodix_ts_core *cd)
+{
+	if (!cd->fod_registered)
+		return;
+
+	mutex_lock(&cd->input_dev->mutex);
+	goodix_manet_report_fod(cd, false);
+	cd->fod_registered = false;
+	mutex_unlock(&cd->input_dev->mutex);
+
+	unregister_touch_panel(0);
+}
+#endif
+
 static void goodix_ts_report_finger(struct input_dev *dev,
 		struct goodix_touch_data *touch_data,
 		const struct goodix_ts_board_data *board_data)
 {
 	unsigned int touch_num = touch_data->touch_num;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	struct goodix_ts_core *cd = input_get_drvdata(dev);
+	bool fod_pressed = false;
+	u8 overlap;
+	int fod_mode;
+#endif
 	int i;
 
 	mutex_lock(&dev->mutex);
+
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (cd->fod_registered && touch_num && touch_data->fod_active &&
+	    !atomic_read(&cd->suspended)) {
+		fod_mode = driver_get_touch_mode(0, DATA_MODE_10);
+		fod_pressed = fod_mode >= 1 && fod_mode <= 3;
+	}
+	goodix_manet_report_fod(cd, fod_pressed);
+	overlap = fod_pressed ? touch_data->fod_overlap : 0;
+#endif
 
 	for (i = 0; i < GOODIX_MAX_TOUCH; i++) {
 		if (touch_data->coords[i].status == TS_TOUCH) {
@@ -1215,6 +1302,10 @@ static void goodix_ts_report_finger(struct input_dev *dev,
 					touch_data->coords[i].y * board_data->resolution_factor);
 			input_report_abs(dev, ABS_MT_TOUCH_MAJOR,
 					touch_data->coords[i].w);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+			input_report_abs(dev, ABS_MT_WIDTH_MAJOR, overlap);
+			input_report_abs(dev, ABS_MT_WIDTH_MINOR, overlap);
+#endif
 		} else {
 			input_mt_slot(dev, i);
 			input_mt_report_slot_state(dev, MT_TOOL_FINGER, false);
@@ -1524,6 +1615,11 @@ static int goodix_ts_input_dev_config(struct goodix_ts_core *core_data)
 	input_set_capability(input_dev, EV_KEY, KEY_POWER);
 	input_set_capability(input_dev, EV_KEY, KEY_WAKEUP);
 	input_set_capability(input_dev, EV_KEY, KEY_GOTO);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	input_set_capability(input_dev, EV_KEY, BTN_INFO);
+	input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR, 0, U8_MAX, 0, 0);
+	input_set_abs_params(input_dev, ABS_MT_WIDTH_MINOR, 0, U8_MAX, 0, 0);
+#endif
 
 	r = input_register_device(input_dev);
 	if (r < 0) {
@@ -1740,6 +1836,10 @@ static void goodix_ts_release_connects(struct goodix_ts_core *core_data)
 	int i;
 
 	mutex_lock(&input_dev->mutex);
+
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	goodix_manet_report_fod(core_data, false);
+#endif
 
 	for (i = 0; i < GOODIX_MAX_TOUCH; i++) {
 		input_mt_slot(input_dev, i);
@@ -2051,6 +2151,10 @@ int goodix_ts_stage2_init(struct goodix_ts_core *cd)
 			goto err_finger;
 		}
 	}
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (is_primary && of_device_is_compatible(node, "xiaomi,manet-spi"))
+		goodix_manet_register_fod(cd);
+#endif
 #ifdef CONFIG_ARCH_QTI_VM
 		goto skip_goodix_ts_irq_setup;
 #endif
@@ -2092,6 +2196,9 @@ skip_goodix_ts_irq_setup:
 
 	return 0;
 exit:
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	goodix_manet_unregister_fod(cd);
+#endif
 	goodix_ts_pen_dev_remove(cd);
 err_finger:
 	goodix_ts_input_dev_remove(cd);
@@ -2196,6 +2303,12 @@ upgrade:
 #ifdef CONFIG_ARCH_QTI_VM
 skip_to_stage2_init:
 #endif
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (kthread_should_stop()) {
+		ret = -EINTR;
+		goto uninit_fw;
+	}
+#endif
 	/* init other resources */
 	ret = goodix_ts_stage2_init(cd);
 	if (ret) {
@@ -2223,13 +2336,24 @@ static int goodix_start_later_init(struct goodix_ts_core *ts_core)
 {
 	struct task_struct *init_thrd;
 	/* create and run update thread */
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	init_thrd = kthread_create(goodix_later_init_thread,
+			ts_core, "goodix_init_thread");
+#else
 	init_thrd = kthread_run(goodix_later_init_thread,
 				ts_core, "goodix_init_thread");
+#endif
 	if (IS_ERR_OR_NULL(init_thrd)) {
 		ts_err("Failed to create update thread:%ld",
 			PTR_ERR(init_thrd));
 		return -EFAULT;
 	}
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	/* Retain the task until remove, including after it has exited. */
+	get_task_struct(init_thrd);
+	ts_core->init_thread = init_thrd;
+	wake_up_process(init_thrd);
+#endif
 	return 0;
 }
 
@@ -2653,6 +2777,13 @@ static int goodix_ts_remove(struct platform_device *pdev)
 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
 	struct goodix_ts_esd *ts_esd = &core_data->ts_esd;
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (core_data->init_thread) {
+		kthread_stop(core_data->init_thread);
+		put_task_struct(core_data->init_thread);
+	}
+#endif
+
 	goodix_ts_unregister_notifier(&core_data->ts_notifier);
 	goodix_tools_exit();
 
@@ -2662,6 +2793,13 @@ static int goodix_ts_remove(struct platform_device *pdev)
 	#endif
 		inspect_module_exit();
 		hw_ops->irq_enable(core_data, false);
+
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+		/* The hardware callback disables the IRQ without draining it. */
+		if (!IS_ENABLED(CONFIG_ARCH_QTI_VM))
+			synchronize_irq(core_data->irq);
+		goodix_manet_unregister_fod(core_data);
+#endif
 
 	#if defined(CONFIG_DRM)
 		if (core_data->notifier_cookie)

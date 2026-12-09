@@ -385,6 +385,10 @@ struct goodix_pen_coords {
 struct goodix_touch_data {
 	int touch_num;
 	struct goodix_ts_coords coords[GOODIX_MAX_TOUCH];
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	bool fod_active;
+	u8 fod_overlap;
+#endif
 };
 
 struct goodix_ts_key {
@@ -493,6 +497,11 @@ struct goodix_ts_core {
 	struct goodix_ts_hw_ops *hw_ops;
 	struct input_dev *input_dev;
 	struct input_dev *pen_dev;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	struct task_struct *init_thread;
+	bool fod_registered;
+	bool fod_pressed;
+#endif
 	/* TODO counld we remove this from core data? */
 	struct goodix_ts_event ts_event;
 

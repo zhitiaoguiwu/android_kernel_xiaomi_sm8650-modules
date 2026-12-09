@@ -1048,6 +1048,13 @@ static int brl_esd_check(struct goodix_ts_core *cd)
 #define COOR_DATA_CHECKSUM_SIZE		2
 
 #define GOODIX_TOUCH_EVENT			0x80
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+#define GOODIX_FOD_PRESS			BIT(3)
+#define GOODIX_TOUCH_FOD_EVENT			(GOODIX_TOUCH_EVENT | GOODIX_FOD_PRESS)
+#define GOODIX_FOD_OVERLAP_SIZE			1
+#else
+#define GOODIX_FOD_OVERLAP_SIZE			0
+#endif
 #define GOODIX_REQUEST_EVENT		0x40
 #define GOODIX_GESTURE_EVENT		0x20
 #define POINT_TYPE_STYLUS_HOVER		0x01
@@ -1125,8 +1132,9 @@ static int goodix_touch_handler(struct goodix_ts_core *cd,
 	struct goodix_ic_info_misc *misc = &cd->ic_info.misc;
 	struct goodix_touch_data *touch_data = &ts_event->touch_data;
 	struct goodix_pen_data *pen_data = &ts_event->pen_data;
-	static u8 buffer[IRQ_EVENT_HEAD_LEN +
-			 BYTES_PER_POINT * GOODIX_MAX_TOUCH + 2];
+	static u8 buffer[IRQ_EVENT_HEAD_LEN + BYTES_PER_POINT * GOODIX_MAX_TOUCH +
+			 COOR_DATA_CHECKSUM_SIZE + GOODIX_FOD_OVERLAP_SIZE];
+	u32 read_len = 0;
 	u8 touch_num = 0;
 	int ret = 0;
 	u8 point_type = 0;
@@ -1145,11 +1153,17 @@ static int goodix_touch_handler(struct goodix_ts_core *cd,
 		return -EINVAL;
 	}
 
-	if (unlikely(touch_num > 2)) {
+	if (unlikely(touch_num > 2))
+		read_len = (touch_num - 2) * BYTES_PER_POINT;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	/* The overlap byte is after the coordinate checksum. */
+	if (touch_num >= 2 && buffer[0] == GOODIX_TOUCH_FOD_EVENT)
+		read_len += GOODIX_FOD_OVERLAP_SIZE;
+#endif
+	if (read_len) {
 		ret = hw_ops->read(cd,
 				misc->touch_data_addr + pre_buf_len,
-				&buffer[pre_buf_len],
-				(touch_num - 2) * BYTES_PER_POINT);
+				&buffer[pre_buf_len], read_len);
 		if (ret) {
 			ts_debug("failed get touch data");
 			return ret;
@@ -1207,6 +1221,12 @@ static int goodix_touch_handler(struct goodix_ts_core *cd,
 		} else {
 			ts_event->event_type = EVENT_TOUCH;
 			goodix_parse_finger(touch_data, buffer, touch_num);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+			touch_data->fod_active = buffer[0] & GOODIX_FOD_PRESS;
+			if (touch_data->touch_num && buffer[0] == GOODIX_TOUCH_FOD_EVENT)
+				touch_data->fod_overlap = buffer[IRQ_EVENT_HEAD_LEN +
+					touch_num * BYTES_PER_POINT + COOR_DATA_CHECKSUM_SIZE];
+#endif
 			pre_finger_num = touch_num;
 		}
 	}
