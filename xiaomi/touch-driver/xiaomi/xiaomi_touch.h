@@ -343,6 +343,9 @@ int xiaomi_touch_sys_init(void);
 int xiaomi_touch_sys_remove(void);
 #ifdef CONFIG_TARGET_PRODUCT_MANET
 extern struct mutex fod_press_status_mutex;
+int manet_fod_register_notifier(struct notifier_block *nb);
+int manet_fod_unregister_notifier(struct notifier_block *nb);
+void manet_fod_notify_mode(void);
 bool xiaomi_touch_panel_registered(s8 touch_id);
 void xiaomi_touch_clear_fod_status_locked(void);
 int xiaomi_touch_set_manet_fod_mode(int mode);

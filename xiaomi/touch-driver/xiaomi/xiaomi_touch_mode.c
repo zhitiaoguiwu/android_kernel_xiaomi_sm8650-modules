@@ -55,6 +55,26 @@ static bool sensorhub_nonui_enable = true;
 #endif
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
+static BLOCKING_NOTIFIER_HEAD(manet_fod_notifiers);
+
+int manet_fod_register_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&manet_fod_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(manet_fod_register_notifier);
+
+int manet_fod_unregister_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&manet_fod_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(manet_fod_unregister_notifier);
+
+void manet_fod_notify_mode(void)
+{
+	/* The controller may report a release from inside its callback. */
+	blocking_notifier_call_chain(&manet_fod_notifiers, DATA_MODE_10, NULL);
+}
+
 void xiaomi_touch_set_manet_fod_mode_locked(int mode)
 {
 	lockdep_assert_held(&fod_press_status_mutex);
@@ -78,6 +98,8 @@ int xiaomi_touch_set_manet_fod_mode(int mode)
 	else
 		ret = -ENODEV;
 	mutex_unlock(&fod_press_status_mutex);
+	if (!ret)
+		manet_fod_notify_mode();
 
 	return ret;
 }

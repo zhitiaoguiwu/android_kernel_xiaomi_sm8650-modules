@@ -940,6 +940,7 @@ static int xiaomi_touch_remove(struct platform_device *pdev)
 	manet_touch_ready = false;
 	xiaomi_touch_set_manet_fod_mode_locked(0);
 	mutex_unlock(&fod_press_status_mutex);
+	manet_fod_notify_mode();
 	xiaomi_touch_operation_remove();
 	xiaomi_touch_sys_remove();
 	return 0;
