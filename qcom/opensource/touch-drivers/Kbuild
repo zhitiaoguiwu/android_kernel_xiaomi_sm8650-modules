@@ -188,6 +188,9 @@ ifeq ($(CONFIG_TOUCHSCREEN_GOODIX_BRL), y)
 		 ./goodix_berlin_driver/goodix_brl_i2c.o
 
 ifeq ($(CONFIG_TARGET_PRODUCT_MANET), y)
+	# Keep both modules in one modpost pass and their install paths local.
+	obj-m += xiaomi_touch/
+	ccflags-y += -I$(TOUCH_ROOT)/xiaomi_touch -DTOUCH_FOD_SUPPORT -DCONFIG_TARGET_PRODUCT_MANET
 	# The Manet vendor module list loads Goodix with QTS linked into it.
 	goodix_core-y := $(goodix_objects) ./qts/qts_core.o
 	obj-$(CONFIG_MSM_TOUCH) += goodix_core.o
