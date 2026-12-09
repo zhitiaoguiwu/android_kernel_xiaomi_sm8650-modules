@@ -222,6 +222,60 @@ static int gsx_gesture_exit(struct goodix_ts_core *cd,
 	return 0;
 }
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+int goodix_manet_read_fod(struct goodix_ts_core *cd,
+			 struct goodix_manet_fod_event *event)
+{
+	const struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
+	u8 buf[18];
+	int ret;
+
+	ret = hw_ops->read(cd, cd->ic_info.misc.touch_data_addr, buf, sizeof(buf));
+	if (ret)
+		goto rearm;
+
+	if (buf[17] >= GOODIX_MAX_TOUCH) {
+		ret = -EINVAL;
+		goto rearm;
+	}
+
+	if (checksum_cmp(buf, 8, CHECKSUM_MODE_U8_LE)) {
+		/* The firmware can leave a cleared header on FOD release. */
+		if (!buf[0] && buf[4] == GOODIX_GESTURE_FOD_UP) {
+			*event = (struct goodix_manet_fod_event) {
+				.pressed = false,
+				.slot = buf[17],
+			};
+			return 0;
+		}
+		ret = -EBADMSG;
+		goto rearm;
+	}
+
+	if (!(buf[0] & BIT(5))) {
+		ret = -ENOMSG;
+		goto rearm;
+	}
+
+	if (buf[4] != GOODIX_GESTURE_FOD_DOWN && buf[4] != GOODIX_GESTURE_FOD_UP) {
+		ret = -EOPNOTSUPP;
+		goto rearm;
+	}
+
+	/* Manet's gesture mode clears the IRQ status in firmware. */
+	event->pressed = buf[4] == GOODIX_GESTURE_FOD_DOWN;
+	event->x = get_unaligned_le16(&buf[8]);
+	event->y = get_unaligned_le16(&buf[10]);
+	event->overlap = buf[12];
+	event->slot = buf[17];
+	return 0;
+
+rearm:
+	hw_ops->gesture(cd, GESTURE_FOD_PRESS);
+	return ret;
+}
+#endif
+
 /**
  * gsx_gesture_ist - Gesture Irq handle
  * This functions is excuted when interrupt happended and

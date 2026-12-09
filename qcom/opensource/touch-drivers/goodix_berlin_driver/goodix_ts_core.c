@@ -31,6 +31,7 @@
 #include "goodix_ts_core.h"
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
+#include <linux/pm_wakeup.h>
 #include <linux/sched/task.h>
 #include "xiaomi_touch.h"
 #endif
@@ -1219,6 +1220,133 @@ static void goodix_manet_report_fod(struct goodix_ts_core *cd, bool pressed)
 		update_fod_press_status(0);
 }
 
+static void goodix_ts_release_connects(struct goodix_ts_core *cd);
+
+static bool goodix_manet_fod_enabled(struct goodix_ts_core *cd)
+{
+	int mode = driver_get_touch_mode(0, DATA_MODE_10);
+
+	return cd->fod_registered && cd->fod_wakeup &&
+		device_may_wakeup(&cd->pdev->dev) && mode >= 1 && mode <= 3;
+}
+
+static void goodix_manet_exit_doze(struct goodix_ts_core *cd)
+{
+	lockdep_assert_held(&cd->fod_lock);
+	if (!cd->fod_doze)
+		return;
+
+	cd->hw_ops->irq_enable(cd, false);
+	disable_irq_wake(cd->irq);
+	cd->fod_doze = false;
+	goodix_ts_release_connects(cd);
+}
+
+/* Called with the IRQ disabled, after a reset when coming from deep sleep. */
+static int goodix_manet_enter_doze(struct goodix_ts_core *cd)
+{
+	int ret;
+
+	lockdep_assert_held(&cd->fod_lock);
+	ret = cd->hw_ops->gesture(cd, GESTURE_FOD_PRESS);
+	if (ret)
+		return ret;
+
+	cd->hw_ops->irq_enable(cd, true);
+	ret = enable_irq_wake(cd->irq);
+	if (ret) {
+		cd->hw_ops->irq_enable(cd, false);
+		return ret;
+	}
+	cd->fod_doze = true;
+	return 0;
+}
+
+static void goodix_manet_sync_mode(struct goodix_ts_core *cd)
+{
+	bool enabled;
+	int ret;
+
+	lockdep_assert_held(&cd->fod_lock);
+	if (cd->removing || !cd->fod_registered)
+		return;
+
+	enabled = goodix_manet_fod_enabled(cd);
+	if (!atomic_read(&cd->suspended)) {
+		if (!driver_get_touch_mode(0, DATA_MODE_10)) {
+			mutex_lock(&cd->input_dev->mutex);
+			goodix_manet_report_fod(cd, false);
+			mutex_unlock(&cd->input_dev->mutex);
+		}
+		return;
+	}
+	if (enabled == cd->fod_doze || !completion_done(&cd->bus_resumed))
+		return;
+
+	if (enabled) {
+		ret = cd->hw_ops->resume(cd);
+		if (!ret)
+			ret = goodix_manet_enter_doze(cd);
+		if (!ret)
+			return;
+		ts_err("Failed to switch from sleep to FOD: %d", ret);
+	} else {
+		goodix_manet_exit_doze(cd);
+		cd->hw_ops->reset(cd, GOODIX_NORMAL_RESET_DELAY_MS);
+	}
+	cd->hw_ops->suspend(cd);
+}
+
+static int goodix_manet_mode_changed(struct notifier_block *nb,
+				     unsigned long action, void *data)
+{
+	struct goodix_ts_core *cd = container_of(nb, struct goodix_ts_core, fod_notifier);
+
+	/* Read the latest mode, including concurrent disable requests. */
+	mutex_lock(&cd->fod_lock);
+	goodix_manet_sync_mode(cd);
+	mutex_unlock(&cd->fod_lock);
+	return NOTIFY_OK;
+}
+
+static void goodix_manet_gesture_irq(struct goodix_ts_core *cd)
+{
+	const struct goodix_ts_board_data *board = &cd->board_data;
+	struct goodix_manet_fod_event event;
+	struct input_dev *dev = cd->input_dev;
+	u32 x, y;
+
+	lockdep_assert_held(&cd->fod_lock);
+	if (goodix_manet_read_fod(cd, &event))
+		return;
+
+	x = (u32)event.x * board->resolution_factor;
+	y = (u32)event.y * board->resolution_factor;
+	if (event.pressed && (x > board->panel_max_x || y > board->panel_max_y))
+		return;
+
+	mutex_lock(&dev->mutex);
+	if (!event.pressed && !cd->fod_pressed)
+		goto out;
+
+	goodix_manet_report_fod(cd, event.pressed);
+	if (event.pressed && !cd->fod_pressed)
+		goto out;
+
+	input_report_key(dev, BTN_TOUCH, event.pressed);
+	input_mt_slot(dev, event.slot);
+	input_mt_report_slot_state(dev, MT_TOOL_FINGER, event.pressed);
+	if (event.pressed) {
+		input_report_abs(dev, ABS_MT_POSITION_X, x);
+		input_report_abs(dev, ABS_MT_POSITION_Y, y);
+		input_report_abs(dev, ABS_MT_WIDTH_MAJOR, event.overlap);
+		input_report_abs(dev, ABS_MT_WIDTH_MINOR, event.overlap);
+	}
+	input_sync(dev);
+out:
+	mutex_unlock(&dev->mutex);
+}
+
 static void goodix_manet_register_fod(struct goodix_ts_core *cd)
 {
 	const struct goodix_ts_board_data *board = &cd->board_data;
@@ -1238,10 +1366,25 @@ static void goodix_manet_register_fod(struct goodix_ts_core *cd)
 	param.tx_num = cd->ic_info.parm.drv_num;
 	param.super_resolution_factor = board->resolution_factor;
 	ret = register_touch_panel(cd->bus->dev, 0, &param, NULL);
-	if (ret)
+	if (ret) {
 		ts_err("Failed to register Xiaomi touch panel: %d", ret);
+		return;
+	}
+	cd->fod_notifier.notifier_call = goodix_manet_mode_changed;
+	ret = manet_fod_register_notifier(&cd->fod_notifier);
+	if (ret) {
+		ts_err("Failed to register FOD mode notifier: %d", ret);
+		unregister_touch_panel(0);
+		return;
+	}
+	mutex_lock(&cd->fod_lock);
+	cd->fod_registered = true;
+	ret = device_init_wakeup(&cd->pdev->dev, true);
+	if (!ret)
+		cd->fod_wakeup = true;
 	else
-		cd->fod_registered = true;
+		ts_err("Failed to enable FOD wakeup: %d", ret);
+	mutex_unlock(&cd->fod_lock);
 }
 
 static void goodix_manet_unregister_fod(struct goodix_ts_core *cd)
@@ -1249,10 +1392,16 @@ static void goodix_manet_unregister_fod(struct goodix_ts_core *cd)
 	if (!cd->fod_registered)
 		return;
 
+	manet_fod_unregister_notifier(&cd->fod_notifier);
+	mutex_lock(&cd->fod_lock);
+	goodix_manet_exit_doze(cd);
 	mutex_lock(&cd->input_dev->mutex);
 	goodix_manet_report_fod(cd, false);
 	cd->fod_registered = false;
 	mutex_unlock(&cd->input_dev->mutex);
+	device_init_wakeup(&cd->pdev->dev, false);
+	cd->fod_wakeup = false;
+	mutex_unlock(&cd->fod_lock);
 
 	unregister_touch_panel(0);
 }
@@ -1858,7 +2007,7 @@ static void goodix_ts_release_connects(struct goodix_ts_core *core_data)
  * goodix_ts_suspend - Touchscreen suspend function
  * Called by PM/FB/EARLYSUSPEN module to put the device to  sleep
  */
-static int goodix_ts_suspend(struct goodix_ts_core *core_data)
+static int goodix_ts_suspend_panel(struct goodix_ts_core *core_data)
 {
 	struct goodix_ext_module *ext_module, *next;
 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
@@ -1899,6 +2048,14 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
 	mutex_unlock(&goodix_modules.mutex);
 
 	/* enter sleep mode or power off */
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (goodix_manet_fod_enabled(core_data)) {
+		ret = goodix_manet_enter_doze(core_data);
+		if (!ret)
+			goto out;
+		ts_err("Failed to arm FOD, entering normal sleep: %d", ret);
+	}
+#endif
 	if (hw_ops->suspend)
 		hw_ops->suspend(core_data);
 
@@ -1931,7 +2088,7 @@ out:
  * goodix_ts_resume - Touchscreen resume function
  * Called by PM/FB/EARLYSUSPEN module to wakeup device
  */
-static int goodix_ts_resume(struct goodix_ts_core *core_data)
+static int goodix_ts_resume_panel(struct goodix_ts_core *core_data)
 {
 	struct goodix_ext_module *ext_module, *next;
 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
@@ -1943,7 +2100,12 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 
 	ts_info("Resume start");
 	atomic_set(&core_data->suspended, 0);
-	hw_ops->irq_enable(core_data, false);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (core_data->fod_doze)
+		goodix_manet_exit_doze(core_data);
+	else
+#endif
+		hw_ops->irq_enable(core_data, false);
 
 	mutex_lock(&goodix_modules.mutex);
 	if (!list_empty(&goodix_modules.head)) {
@@ -1991,6 +2153,40 @@ out:
 	goodix_ts_blocking_notify(NOTIFY_RESUME, NULL);
 	ts_info("Resume end");
 	return 0;
+}
+
+static int goodix_ts_set_panel_state(struct goodix_ts_core *cd, bool suspend)
+{
+	int ret;
+
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	mutex_lock(&cd->fod_lock);
+	if (cd->removing) {
+		mutex_unlock(&cd->fod_lock);
+		return -ENODEV;
+	}
+	/* QTS consumes notifications even while the SPI parent is asleep. */
+	cd->panel_suspended = suspend;
+	if (!completion_done(&cd->bus_resumed) || cd->init_stage < CORE_INIT_STAGE2) {
+		mutex_unlock(&cd->fod_lock);
+		return 0;
+	}
+#endif
+	ret = suspend ? goodix_ts_suspend_panel(cd) : goodix_ts_resume_panel(cd);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	mutex_unlock(&cd->fod_lock);
+#endif
+	return ret;
+}
+
+static int goodix_ts_suspend(struct goodix_ts_core *cd)
+{
+	return goodix_ts_set_panel_state(cd, true);
+}
+
+static int goodix_ts_resume(struct goodix_ts_core *cd)
+{
+	return goodix_ts_set_panel_state(cd, false);
 }
 
 #if defined(CONFIG_DRM)
@@ -2315,7 +2511,15 @@ skip_to_stage2_init:
 		ts_err("stage2 init failed");
 		goto uninit_fw;
 	}
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	mutex_lock(&cd->fod_lock);
+#endif
 	cd->init_stage = CORE_INIT_STAGE2;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (!cd->removing && cd->panel_suspended && completion_done(&cd->bus_resumed))
+		goodix_ts_suspend_panel(cd);
+	mutex_unlock(&cd->fod_lock);
+#endif
 	mutex_unlock(&goodix_later_init_tmutex);
 	return 0;
 
@@ -2433,7 +2637,7 @@ static int goodix_ts_suspend_helper(void *data)
 {
 	struct goodix_ts_core *core_data = data;
 
-	if (!core_data || !core_data->ready)
+	if (!core_data || (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET) && !core_data->ready))
 		return 0;
 
 	return goodix_ts_suspend(core_data);
@@ -2443,7 +2647,7 @@ static int goodix_ts_resume_helper(void *data)
 {
 	struct goodix_ts_core *core_data = data;
 
-	if (!core_data || !core_data->ready)
+	if (!core_data || (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET) && !core_data->ready))
 		return 0;
 
 	return goodix_ts_resume(core_data);
@@ -2528,7 +2732,25 @@ static irqreturn_t  goodix_irq_handler(int irq, void *data)
 	if (!mutex_trylock(&core_data->tui_transition_lock))
 		return IRQ_HANDLED;
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	pm_stay_awake(&core_data->pdev->dev);
+	/* Stock waits 38 ticks at 250 Hz for the SPI bus to resume. */
+	if (!wait_for_completion_timeout(&core_data->bus_resumed,
+					 msecs_to_jiffies(152)))
+		goto relax;
+	mutex_lock(&core_data->fod_lock);
+	if (!core_data->removing && completion_done(&core_data->bus_resumed)) {
+		if (core_data->fod_doze)
+			goodix_manet_gesture_irq(core_data);
+		else if (!atomic_read(&core_data->suspended))
+			goodix_ts_threadirq_func(irq, data);
+	}
+	mutex_unlock(&core_data->fod_lock);
+relax:
+	pm_relax(&core_data->pdev->dev);
+#else
 	goodix_ts_threadirq_func(irq, data);
+#endif
 	mutex_unlock(&core_data->tui_transition_lock);
 
 	return IRQ_HANDLED;
@@ -2576,6 +2798,7 @@ static void goodix_ts_fill_qts_vendor_data(struct qts_vendor_data *qts_vendor_da
 	}
 
 	qts_vendor_data->vendor_data = core_data;
+	qts_vendor_data->irq_gpio_flags = core_data->board_data.irq_flags;
 	qts_vendor_data->schedule_suspend = false;
 	qts_vendor_data->schedule_resume = false;
 	qts_vendor_data->qts_vendor_ops.suspend = goodix_ts_suspend_helper;
@@ -2617,7 +2840,7 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	int ret;
 	struct device_node *node;
 	bool qts_en = false;
-	struct qts_vendor_data qts_vendor_data;
+	struct qts_vendor_data qts_vendor_data = {};
 	bool is_primary;
 
 	ts_info("goodix_ts_probe IN");
@@ -2657,6 +2880,11 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	}
 
 	core_data->bus = bus_interface;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	mutex_init(&core_data->fod_lock);
+	init_completion(&core_data->bus_resumed);
+	complete_all(&core_data->bus_resumed);
+#endif
 
 	if (IS_ENABLED(CONFIG_OF) && bus_interface->dev->of_node) {
 		/* parse devicetree property */
@@ -2778,6 +3006,10 @@ static int goodix_ts_remove(struct platform_device *pdev)
 	struct goodix_ts_esd *ts_esd = &core_data->ts_esd;
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
+	mutex_lock(&core_data->fod_lock);
+	core_data->removing = true;
+	complete_all(&core_data->bus_resumed);
+	mutex_unlock(&core_data->fod_lock);
 	if (core_data->init_thread) {
 		kthread_stop(core_data->init_thread);
 		put_task_struct(core_data->init_thread);
@@ -2823,7 +3055,39 @@ static int goodix_ts_remove(struct platform_device *pdev)
 	return 0;
 }
 
-#if defined(CONFIG_PM) && !defined(CONFIG_DRM)
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && defined(CONFIG_PM_SLEEP) && defined(CONFIG_DRM)
+static int goodix_manet_pm_suspend(struct device *dev)
+{
+	struct goodix_ts_core *cd = dev_get_drvdata(dev);
+
+	mutex_lock(&cd->fod_lock);
+	reinit_completion(&cd->bus_resumed);
+	mutex_unlock(&cd->fod_lock);
+	return 0;
+}
+
+static int goodix_manet_pm_resume(struct device *dev)
+{
+	struct goodix_ts_core *cd = dev_get_drvdata(dev);
+
+	mutex_lock(&cd->fod_lock);
+	complete_all(&cd->bus_resumed);
+	if (!cd->removing && cd->init_stage >= CORE_INIT_STAGE2) {
+		if (cd->panel_suspended != atomic_read(&cd->suspended)) {
+			if (cd->panel_suspended)
+				goodix_ts_suspend_panel(cd);
+			else
+				goodix_ts_resume_panel(cd);
+		} else {
+			goodix_manet_sync_mode(cd);
+		}
+	}
+	mutex_unlock(&cd->fod_lock);
+	return 0;
+}
+
+static SIMPLE_DEV_PM_OPS(manet_pm_ops, goodix_manet_pm_suspend, goodix_manet_pm_resume);
+#elif defined(CONFIG_PM) && !defined(CONFIG_DRM)
 static const struct dev_pm_ops dev_pm_ops = {
 #if !defined(CONFIG_FB) && !defined(CONFIG_HAS_EARLYSUSPEND)
 	.suspend = goodix_ts_pm_suspend,
@@ -2843,7 +3107,9 @@ static struct platform_driver goodix_ts_driver = {
 	.driver = {
 		.name = GOODIX_CORE_DRIVER_NAME,
 		.owner = THIS_MODULE,
-#if defined(CONFIG_PM) && !defined(CONFIG_DRM)
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && defined(CONFIG_PM_SLEEP) && defined(CONFIG_DRM)
+		.pm = &manet_pm_ops,
+#elif defined(CONFIG_PM) && !defined(CONFIG_DRM)
 		.pm = &dev_pm_ops,
 #endif
 	},

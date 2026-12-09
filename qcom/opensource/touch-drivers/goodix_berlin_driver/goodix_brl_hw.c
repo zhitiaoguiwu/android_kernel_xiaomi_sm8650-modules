@@ -291,25 +291,29 @@ power_off:
 #define GOODIX_SLEEP_CMD	0x84
 int brl_suspend(struct goodix_ts_core *cd)
 {
-#ifdef GOODIX_SUSPEND_GESTURE_ENABLE
-	struct goodix_ts_cmd sleep_cmd;
+#if defined(GOODIX_SUSPEND_GESTURE_ENABLE) || defined(CONFIG_TARGET_PRODUCT_MANET)
+	struct goodix_ts_cmd sleep_cmd = {
+		.cmd = GOODIX_SLEEP_CMD,
+		.len = 4,
+	};
+	int ret;
 
-	sleep_cmd.cmd = GOODIX_SLEEP_CMD;
-	sleep_cmd.len = 4;
-	if (cd->hw_ops->send_cmd(cd, &sleep_cmd))
-		ts_err("failed send sleep cmd");
+	ret = cd->hw_ops->send_cmd(cd, &sleep_cmd);
+	if (ret)
+		ts_err("failed send sleep cmd: %d", ret);
+	return ret;
 #else
 	if (cd->hw_ops->power_on(cd, 0))
 		ts_err("failed power off");
-#endif
 	return 0;
+#endif
 }
 
 int brl_resume(struct goodix_ts_core *cd)
 {
 	int ret = 0;
 
-#ifdef GOODIX_SUSPEND_GESTURE_ENABLE
+#if defined(GOODIX_SUSPEND_GESTURE_ENABLE) || defined(CONFIG_TARGET_PRODUCT_MANET)
 	ret = cd->hw_ops->reset(cd, GOODIX_NORMAL_RESET_DELAY_MS);
 #else
 	ret = cd->hw_ops->power_on(cd, 1);
@@ -327,6 +331,22 @@ int brl_resume(struct goodix_ts_core *cd)
 int brl_gesture(struct goodix_ts_core *cd, int gesture_type)
 {
 	struct goodix_ts_cmd cmd;
+
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (gesture_type == GESTURE_FOD_PRESS) {
+		struct goodix_ts_cmd fod_cmd = {
+			.cmd = GOODIX_GESTURE_CMD,
+			.len = 6,
+			.data = { 0xff, 0xdf },
+		};
+		int ret;
+
+		ret = cd->hw_ops->send_cmd(cd, &fod_cmd);
+		if (ret)
+			ts_err("failed send FOD gesture cmd: %d", ret);
+		return ret;
+	}
+#endif
 
 	if (cd->bus->ic_type == IC_TYPE_BERLIN_A)
 		cmd.cmd = GOODIX_GESTURE_CMD_BA;

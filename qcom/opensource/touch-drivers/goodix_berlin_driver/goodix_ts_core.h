@@ -487,6 +487,16 @@ struct goodix_ic_config {
 	u8 data[GOODIX_CFG_MAX_SIZE];
 };
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+struct goodix_manet_fod_event {
+	bool pressed;
+	u8 slot;
+	u8 overlap;
+	u16 x;
+	u16 y;
+};
+#endif
+
 struct goodix_ts_core {
 	int init_stage;
 	struct platform_device *pdev;
@@ -499,8 +509,15 @@ struct goodix_ts_core {
 	struct input_dev *pen_dev;
 #ifdef CONFIG_TARGET_PRODUCT_MANET
 	struct task_struct *init_thread;
+	struct mutex fod_lock;
+	struct completion bus_resumed;
+	struct notifier_block fod_notifier;
 	bool fod_registered;
 	bool fod_pressed;
+	bool panel_suspended;
+	bool fod_doze;
+	bool fod_wakeup;
+	bool removing;
 #endif
 	/* TODO counld we remove this from core data? */
 	struct goodix_ts_event ts_event;
@@ -549,6 +566,11 @@ struct goodix_ts_core {
 	bool qts_en;
 	struct mutex tui_transition_lock;
 };
+
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+int goodix_manet_read_fod(struct goodix_ts_core *cd,
+			  struct goodix_manet_fod_event *event);
+#endif
 
 /* external module structures */
 enum goodix_ext_priority {

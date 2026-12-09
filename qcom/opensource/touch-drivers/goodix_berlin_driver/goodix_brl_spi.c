@@ -242,6 +242,11 @@ static int goodix_spi_probe(struct spi_device *spi)
 	 * /sys/devices/platfrom/goodix_ts.0
 	 * goodix_pdev->dev.parent = &client->dev;
 	 */
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	/* Resume the SPI controller before letting the child process wake IRQs. */
+	if (of_device_is_compatible(spi->dev.of_node, "xiaomi,manet-spi"))
+		goodix_pdev->dev.parent = &spi->dev;
+#endif
 	goodix_pdev->dev.platform_data = &goodix_spi_bus[idx];
 	goodix_pdev->dev.release = goodix_pdev_release;
 
