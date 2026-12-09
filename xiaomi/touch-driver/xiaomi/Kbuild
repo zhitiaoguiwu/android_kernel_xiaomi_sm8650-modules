@@ -6,7 +6,9 @@ KDIR := $(TOP)/kernel_platform/common
 LINUX_INC +=	-Iinclude/linux \
 		-Iinclude/linux/drm
 
-LINUX_INC +=	-I$(TOUCHFEATURE_ROOT) \
+ifneq ($(strip $(TOUCHFEATURE_ROOT)),)
+LINUX_INC +=	-I$(TOUCHFEATURE_ROOT)
+endif
 
 CDEFINES += -Wall\
 	-Werror\
@@ -15,6 +17,10 @@ CDEFINES += -Wall\
 KBUILD_CPPFLAGS += $(CDEFINES)
 
 ccflags-y += $(LINUX_INC)
+
+ifeq ($(CONFIG_TARGET_PRODUCT_MANET),y)
+ccflags-y += -DCONFIG_TARGET_PRODUCT_MANET -DTOUCH_FOD_SUPPORT
+endif
 
 ifeq ($(call cc-option-yn, -Wmaybe-uninitialized),y)
 EXTRA_CFLAGS += -Wmaybe-uninitialized

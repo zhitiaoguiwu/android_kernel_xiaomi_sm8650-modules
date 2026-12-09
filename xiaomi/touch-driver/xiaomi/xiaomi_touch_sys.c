@@ -29,7 +29,9 @@ struct {
 
 static DEFINE_MUTEX(gesture_single_tap_mutex);
 static DEFINE_MUTEX(gesture_double_tap_mutex);
-#ifdef TOUCH_FOD_SUPPORT
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+DEFINE_MUTEX(fod_press_status_mutex);
+#elif defined(TOUCH_FOD_SUPPORT)
 static DEFINE_MUTEX(fod_press_status_mutex);
 #endif
 static DEFINE_MUTEX(abnormal_event_mutex);
@@ -66,7 +68,7 @@ static int analy_poll_data(char* poll_data_buf, char* buf)
 	int count = 0;
 	xiaomi_touch_data_t* xiaomi_touch_data = get_xiaomi_touch_data(TOUCH_ID);
 
-	if (!poll_data_buf || !buf)
+	if (!poll_data_buf || !buf || !xiaomi_touch_data || !xiaomi_touch_data->poll_data)
 		return -1;
 	memset(buf, 0x00, PAGE_SIZE);
 	memcpy((char* )xiaomi_touch_data->poll_data, poll_data_buf, sizeof(struct htc_ic_polldata));
@@ -113,18 +115,51 @@ int notify_gesture_single_tap(void)
 EXPORT_SYMBOL_GPL(notify_gesture_single_tap);
 
 #ifdef TOUCH_FOD_SUPPORT
-int update_fod_press_status(int value)
+static void xiaomi_touch_notify_fod_locked(int value)
 {
-	mutex_lock(&fod_press_status_mutex);
-
-	if (value != fod_press_status_value) {
+	if (xiaomi_touch_dev && value != fod_press_status_value) {
 		LOG_INFO("value:%d", value);
-		fod_press_status_value = value;
+		WRITE_ONCE(fod_press_status_value, value);
 		sysfs_notify(&xiaomi_touch_dev->kobj, NULL, "fod_press_status");
 	}
+}
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+void xiaomi_touch_clear_fod_status_locked(void)
+{
+	lockdep_assert_held(&fod_press_status_mutex);
+	xiaomi_touch_notify_fod_locked(0);
+}
+#endif
+
+int update_fod_press_status(int value)
+{
+	int ret = 0;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	int mode;
+#endif
+
+	mutex_lock(&fod_press_status_mutex);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (!xiaomi_touch_panel_registered(TOUCH_ID)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	mode = driver_get_touch_mode(TOUCH_ID, DATA_MODE_10);
+	if (value && (mode < 1 || mode > 3)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+#else
+	if (!xiaomi_touch_dev) {
+		ret = -ENODEV;
+		goto out;
+	}
+#endif
+	xiaomi_touch_notify_fod_locked(value);
+out:
 	mutex_unlock(&fod_press_status_mutex);
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(update_fod_press_status);
 #endif // TOUCH_FOD_SUPPORT
@@ -195,7 +230,7 @@ CREATE_ATTR(gesture_double_tap_state, {
 
 #ifdef TOUCH_FOD_SUPPORT
 CREATE_ATTR(fod_press_status, {
-		return snprintf(buf, PAGE_SIZE, "%d\n", fod_press_status_value);
+		return snprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(fod_press_status_value));
 	},
 	{
 		return count;
@@ -205,6 +240,17 @@ CREATE_ATTR(fod_longpress_gesture_enabled, {
 	},
 	{
 		int input;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+		int ret;
+
+		ret = kstrtoint(buf, 10, &input);
+		if (ret)
+			return ret;
+
+		ret = xiaomi_touch_set_manet_fod_mode(input);
+		if (ret)
+			return ret;
+#else
 
 		if (sscanf(buf, "%d", &input) < 0)
 			return -EINVAL;
@@ -222,6 +268,7 @@ CREATE_ATTR(fod_longpress_gesture_enabled, {
 				xiaomi_touch_driver_param->hardware_operation.ic_set_fod_value(info, FOD_VALUE_LEN);
 			}
 		}
+#endif
 
 		return count;
 	});
@@ -310,10 +357,18 @@ CREATE_ATTR(touch_ic_buffer, {
 	});
 
 CREATE_ATTR(resolution_factor, {
-		xiaomi_touch_driver_param_t *xiaomi_touch_driver_param = get_xiaomi_touch_driver_param(TOUCH_ID);
+		xiaomi_touch_driver_param_t *xiaomi_touch_driver_param;
 		int factor = 1;
+
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+		mutex_lock(&fod_press_status_mutex);
+#endif
+		xiaomi_touch_driver_param = get_xiaomi_touch_driver_param(TOUCH_ID);
 		if (xiaomi_touch_driver_param)
 			factor = xiaomi_touch_driver_param->hardware_param.super_resolution_factor;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+		mutex_unlock(&fod_press_status_mutex);
+#endif
 
 		return snprintf(buf, PAGE_SIZE, "%d", factor);
 	},
@@ -638,28 +693,54 @@ static struct attribute *touch_attr_group[] = {
 	NULL,
 };
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+static umode_t manet_touch_attr_visible(struct kobject *kobj,
+				       struct attribute *attr, int index)
+{
+	if (attr == &dev_attr_fod_press_status.attr ||
+	    attr == &dev_attr_fod_longpress_gesture_enabled.attr ||
+	    attr == &dev_attr_resolution_factor.attr)
+		return attr->mode;
+	return 0;
+}
+#endif
+
 int xiaomi_touch_sys_init(void)
 {
-	int ret = 0;
+	struct device *dev;
+	int ret;
+
 	LOG_ERROR("enter");
 	xiaomi_touch_class = class_create(THIS_MODULE, "touch");
-
-	if (!xiaomi_touch_class) {
+	if (IS_ERR(xiaomi_touch_class)) {
+		ret = PTR_ERR(xiaomi_touch_class);
+		xiaomi_touch_class = NULL;
 		LOG_ERROR("create device class err");
-		return -1;
+		return ret;
 	}
 
-	xiaomi_touch_dev = device_create(xiaomi_touch_class, NULL, 'T', NULL, "touch_dev");
-	if (!xiaomi_touch_dev) {
+	dev = device_create(xiaomi_touch_class, NULL, 'T', NULL, "touch_dev");
+	if (IS_ERR(dev)) {
+		ret = PTR_ERR(dev);
 		LOG_ERROR("create device dev err");
-		return -1;
+		goto destroy_class;
 	}
 
+	xiaomi_touch_dev = dev;
 	xiaomi_touch_attrs.attrs = touch_attr_group;
-	ret = sysfs_create_group(&xiaomi_touch_dev->kobj, &xiaomi_touch_attrs);
-	if (ret)
-		LOG_ERROR("ERROR: Cannot create sysfs structure!:%d", ret);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	xiaomi_touch_attrs.is_visible = manet_touch_attr_visible;
+#endif
+	ret = sysfs_create_group(&dev->kobj, &xiaomi_touch_attrs);
+	if (!ret)
+		return 0;
 
+	LOG_ERROR("ERROR: Cannot create sysfs structure!:%d", ret);
+	device_destroy(xiaomi_touch_class, 'T');
+	xiaomi_touch_dev = NULL;
+destroy_class:
+	class_destroy(xiaomi_touch_class);
+	xiaomi_touch_class = NULL;
 	return ret;
 }
 
@@ -668,8 +749,15 @@ int xiaomi_touch_sys_remove(void)
 
 	if (xiaomi_touch_dev) {
 		sysfs_remove_group(&xiaomi_touch_dev->kobj, &xiaomi_touch_attrs);
+#ifdef TOUCH_FOD_SUPPORT
+		mutex_lock(&fod_press_status_mutex);
+#endif
 		device_destroy(xiaomi_touch_class, 'T');
 		xiaomi_touch_dev = NULL;
+#ifdef TOUCH_FOD_SUPPORT
+		WRITE_ONCE(fod_press_status_value, 0);
+		mutex_unlock(&fod_press_status_mutex);
+#endif
 	}
 
 	if (xiaomi_touch_class) {

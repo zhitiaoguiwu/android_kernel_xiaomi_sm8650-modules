@@ -17,6 +17,16 @@
 
 #include "xiaomi_touch.h"
 static xiaomi_touch_t xiaomi_touch;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+/* The SPI panel and the touchfeature platform device can bind in either order. */
+static bool manet_touch_ready;
+
+bool xiaomi_touch_panel_registered(s8 touch_id)
+{
+	lockdep_assert_held(&fod_press_status_mutex);
+	return touch_id == 0 && manet_touch_ready && xiaomi_touch.panel_register_mask;
+}
+#endif
 static struct task_struct *xiaomi_touch_temp_thread;
 
 #define NETLINK_TEST 24
@@ -359,6 +369,23 @@ int register_touch_panel(struct device *dev, s8 touch_id, hardware_param_t *hard
 	xiaomi_touch_data_t *xiaomi_touch_data = NULL;
 	u32 alloc_size = 0;
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	/* Goodix supplies input events directly, without THP buffers or IC ops. */
+	if (!dev || !of_device_is_compatible(dev->of_node, "xiaomi,manet-spi") ||
+	    touch_id != 0 || !hardware_param || hardware_operation)
+		return -EINVAL;
+
+	mutex_lock(&fod_press_status_mutex);
+	if (xiaomi_touch.panel_register_mask) {
+		mutex_unlock(&fod_press_status_mutex);
+		return -EBUSY;
+	}
+	xiaomi_touch.xiaomi_touch_driver_param[0].hardware_param = *hardware_param;
+	xiaomi_touch.panel_register_mask = BIT(0);
+	mutex_unlock(&fod_press_status_mutex);
+	return 0;
+#endif
+
 	LOG_INFO("enter");
 	if (IS_TOUCH_ID_INVALID(touch_id)) {
 		LOG_ERROR("touch id error, please check it!");
@@ -502,6 +529,17 @@ void unregister_touch_panel(s8 touch_id)
 {
 	xiaomi_touch_data_t *xiaomi_touch_data = NULL;
 	xiaomi_touch_driver_param_t *xiaomi_touch_driver_param = NULL;
+
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (touch_id == 0) {
+		mutex_lock(&fod_press_status_mutex);
+		if (manet_touch_ready)
+			xiaomi_touch_set_manet_fod_mode_locked(0);
+		xiaomi_touch.panel_register_mask = 0;
+		mutex_unlock(&fod_press_status_mutex);
+	}
+	return;
+#endif
 	if (!(xiaomi_touch.panel_register_mask & (1 << touch_id))) {
 		LOG_ERROR("touch id %d didn't register, break unregister!", touch_id);
 		return;
@@ -864,6 +902,22 @@ static void xiaomi_unregister_power_supply_event(void)
 
 static int xiaomi_touch_probe(struct platform_device *pdev)
 {
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	int ret;
+
+	ret = xiaomi_touch_sys_init();
+	if (ret)
+		return ret;
+	ret = xiaomi_touch_operation_init(&xiaomi_touch);
+	if (ret) {
+		xiaomi_touch_sys_remove();
+		return ret;
+	}
+	mutex_lock(&fod_press_status_mutex);
+	manet_touch_ready = true;
+	mutex_unlock(&fod_press_status_mutex);
+	return 0;
+#endif
 	LOG_INFO("enter");
 #ifdef TOUCH_KNOCK_SUPPORT
 	knock_node_init();
@@ -881,6 +935,15 @@ static int xiaomi_touch_probe(struct platform_device *pdev)
 
 static int xiaomi_touch_remove(struct platform_device *pdev)
 {
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	mutex_lock(&fod_press_status_mutex);
+	manet_touch_ready = false;
+	xiaomi_touch_set_manet_fod_mode_locked(0);
+	mutex_unlock(&fod_press_status_mutex);
+	xiaomi_touch_operation_remove();
+	xiaomi_touch_sys_remove();
+	return 0;
+#endif
 	LOG_INFO("enter");
 	xiaomi_touch_evdev_remove();
     netlink_exit();

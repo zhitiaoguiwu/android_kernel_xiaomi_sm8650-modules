@@ -341,6 +341,13 @@ int xiaomi_touch_mode(private_data_t *client_private_data, u32 user_size, unsign
 
 int xiaomi_touch_sys_init(void);
 int xiaomi_touch_sys_remove(void);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+extern struct mutex fod_press_status_mutex;
+bool xiaomi_touch_panel_registered(s8 touch_id);
+void xiaomi_touch_clear_fod_status_locked(void);
+int xiaomi_touch_set_manet_fod_mode(int mode);
+void xiaomi_touch_set_manet_fod_mode_locked(int mode);
+#endif
 int xiaomi_touch_evdev_init(xiaomi_touch_t *xiaomi_touch);
 void add_input_event_timeline_before_event_time(int type, u64 frame_count, s64 start_time, s64 end_time);
 bool init_input_event_timeline(void);

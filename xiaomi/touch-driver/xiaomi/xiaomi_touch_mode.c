@@ -54,10 +54,45 @@ static bool sensorhub_nonui_enable = true;
 #define GESTURE_TOUCH_AND_HOLD_UP_EVENT 0x81
 #endif
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+void xiaomi_touch_set_manet_fod_mode_locked(int mode)
+{
+	lockdep_assert_held(&fod_press_status_mutex);
+
+	touch_mode[0][DATA_MODE_10][SET_CUR_VALUE] = mode;
+	WRITE_ONCE(touch_mode[0][DATA_MODE_10][GET_CUR_VALUE], mode);
+	if (mode < 1 || mode > 3)
+		xiaomi_touch_clear_fod_status_locked();
+}
+
+int xiaomi_touch_set_manet_fod_mode(int mode)
+{
+	int ret = 0;
+
+	if (mode < 0 || mode > 3)
+		return -EINVAL;
+
+	mutex_lock(&fod_press_status_mutex);
+	if (xiaomi_touch_panel_registered(0))
+		xiaomi_touch_set_manet_fod_mode_locked(mode);
+	else
+		ret = -ENODEV;
+	mutex_unlock(&fod_press_status_mutex);
+
+	return ret;
+}
+#endif
+
 void driver_update_touch_mode(s8 touch_id, int _touch_mode[DATA_MODE_33], long update_mode_mask)
 {
 	int i = 0;
 	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(touch_id);
+
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (touch_id == 0 && (update_mode_mask & BIT(DATA_MODE_10)))
+		xiaomi_touch_set_manet_fod_mode(_touch_mode[DATA_MODE_10]);
+	return;
+#endif
 
 	if (!xiaomi_touch_data) {
 		LOG_ERROR("xiaomi_touch_data is NULL");
@@ -89,7 +124,7 @@ int driver_get_touch_mode(s8 touch_id, int mode)
 {
 	if (touch_id < 0 || touch_id >= MAX_TOUCH_PANEL_COUNT || mode < 0 || mode >= DATA_MODE_33)
 		return -1;
-	return touch_mode[touch_id][mode][GET_CUR_VALUE];
+	return READ_ONCE(touch_mode[touch_id][mode][GET_CUR_VALUE]);
 }
 EXPORT_SYMBOL_GPL(driver_get_touch_mode);
 
@@ -729,9 +764,49 @@ static void xiaomi_touch_set_mode_value(common_data_t *common_data)
 	}
 }
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+static int manet_touch_mode(private_data_t *client, u32 size, unsigned long arg)
+{
+	common_data_t data;
+
+	static_assert(sizeof(data) == 520);
+	if (size != sizeof(data))
+		return -EINVAL;
+	if (copy_from_user(&data, (void __user *)arg, sizeof(data)))
+		return -EFAULT;
+	if (READ_ONCE(client->touch_id) != 0 || data.touch_id != 0)
+		return -EINVAL;
+	if (data.mode != DATA_MODE_10)
+		return -EOPNOTSUPP;
+	switch (data.cmd) {
+	case SET_CUR_VALUE:
+		if (data.data_len != 1)
+			return -EINVAL;
+		return xiaomi_touch_set_manet_fod_mode(data.data_buf[0]);
+	case RESET_MODE:
+		return xiaomi_touch_set_manet_fod_mode(0);
+	case GET_CUR_VALUE:
+		mutex_lock(&fod_press_status_mutex);
+		if (!xiaomi_touch_panel_registered(0)) {
+			mutex_unlock(&fod_press_status_mutex);
+			return -ENODEV;
+		}
+		data.data_buf[0] = driver_get_touch_mode(0, DATA_MODE_10);
+		mutex_unlock(&fod_press_status_mutex);
+		data.data_len = 1;
+		return copy_to_user((void __user *)arg, &data, sizeof(data)) ? -EFAULT : 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+#endif
+
 static DEFINE_MUTEX(ioctl_operation_mutex);
 int xiaomi_touch_mode(private_data_t *client_private_data, u32 user_size, unsigned long arg)
 {
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	return manet_touch_mode(client_private_data, user_size, arg);
+#endif
 	mutex_lock(&ioctl_operation_mutex);
 	if (user_size != sizeof(common_data_t)) {
 		LOG_ERROR("error common data size %d %lu, return!", user_size, sizeof(common_data_t));

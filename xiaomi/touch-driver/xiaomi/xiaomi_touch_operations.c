@@ -22,7 +22,8 @@ static int xiaomi_touch_dev_open(struct inode *inode, struct file *file)
 		LOG_ERROR("alloc private memory failed!");
 		return -1;
 	}
-	xiaomi_touch->use_count++;
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET))
+		xiaomi_touch->use_count++;
 	client_private_data->touch_id = -1;
 
 	init_waitqueue_head(&client_private_data->poll_wait_queue_head);
@@ -38,7 +39,14 @@ static int xiaomi_touch_dev_open(struct inode *inode, struct file *file)
 static int xiaomi_touch_dev_release(struct inode *inode, struct file *file)
 {
 	private_data_t *client_private_data = file->private_data;
-	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(client_private_data->touch_id);
+	xiaomi_touch_data_t *xiaomi_touch_data;
+
+	/* Manet has no frame clients in the panel's RCU list. */
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET)) {
+		kzalloc_free(client_private_data);
+		return 0;
+	}
+	xiaomi_touch_data = get_xiaomi_touch_data(client_private_data->touch_id);
 	if (!xiaomi_touch_data) {
 		goto release_end;
 	}
@@ -221,6 +229,22 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd, unsigned
 
 	if (IOCTL_MAGIC_NUMBER != user_magic_number)
 		return -EINVAL;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	if (cmd == _IOW('T', SELECT_TOUCH_ID, int)) {
+		if (arg)
+			return -EINVAL;
+		mutex_lock(&fod_press_status_mutex);
+		if (!xiaomi_touch_panel_registered(0)) {
+			mutex_unlock(&fod_press_status_mutex);
+			return -ENODEV;
+		}
+		WRITE_ONCE(client_private_data->touch_id, 0);
+		mutex_unlock(&fod_press_status_mutex);
+		return 0;
+	}
+	if (cmd != _IOWR('T', COMMON_DATA_CMD, common_data_t))
+		return -ENOTTY;
+#endif
 	LOG_DEBUG("user cmd %d, user size %d, user magic number %d", user_cmd, user_size, user_magic_number);
 	switch (user_cmd) {
 	case RAW_DATA_INDEX:
@@ -324,6 +348,18 @@ static const struct file_operations xiaomitouch_dev_fops = {
 	.llseek = no_llseek,
 };
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+/* Do not expose raw frame operations on a controller without THP buffers. */
+static const struct file_operations manet_touch_fops = {
+	.owner = THIS_MODULE,
+	.open = xiaomi_touch_dev_open,
+	.unlocked_ioctl = xiaomi_touch_dev_ioctl,
+	.compat_ioctl = xiaomi_touch_dev_ioctl,
+	.release = xiaomi_touch_dev_release,
+	.llseek = no_llseek,
+};
+#endif
+
 static struct miscdevice misc_dev = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "xiaomi-touch",
@@ -338,8 +374,11 @@ int xiaomi_touch_operation_init(xiaomi_touch_t *temp_xiaomi_touch)
 		LOG_ERROR("xiaomi touch is NULL, return!");
 		return -1;
 	}
-	ret = misc_register(&misc_dev);
 	xiaomi_touch = temp_xiaomi_touch;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	misc_dev.fops = &manet_touch_fops;
+#endif
+	ret = misc_register(&misc_dev);
 	if (ret)
 		LOG_ERROR("create misc device err:%d\n", ret);
 	return ret;
