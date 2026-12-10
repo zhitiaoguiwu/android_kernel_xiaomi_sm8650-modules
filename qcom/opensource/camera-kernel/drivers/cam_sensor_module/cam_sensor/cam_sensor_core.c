@@ -1414,12 +1414,17 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 	}
 		break;
 	case CAM_QUERY_CAP: {
-		struct  cam_sensor_query_cap sensor_cap;
+		struct cam_sensor_query_cap_manet sensor_cap = {
+			.aperture_slot_id = U32_MAX,
+		};
+		size_t cap_size = sizeof(sensor_cap.base);
 
 		CAM_DBG(CAM_SENSOR, "%s Sensor Queried", s_ctrl->sensor_name);
-		cam_sensor_query_cap(s_ctrl, &sensor_cap);
+		cam_sensor_query_cap(s_ctrl, &sensor_cap.base);
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET) && cmd->size == sizeof(sensor_cap))
+			cap_size = sizeof(sensor_cap);
 		if (copy_to_user(u64_to_user_ptr(cmd->handle),
-			&sensor_cap, sizeof(struct  cam_sensor_query_cap))) {
+			&sensor_cap, cap_size)) {
 			CAM_ERR(CAM_SENSOR, "Failed Copy to User");
 			rc = -EFAULT;
 			goto release_mutex;

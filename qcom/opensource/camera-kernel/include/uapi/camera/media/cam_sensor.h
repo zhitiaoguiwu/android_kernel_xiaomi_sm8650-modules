@@ -270,6 +270,18 @@ struct  cam_sensor_query_cap {
 } __attribute__((packed));
 
 /**
+ * struct cam_sensor_query_cap_manet - extended sensor capabilities
+ * @base: Common sensor capabilities
+ * @aperture_slot_id: Aperture slot, or -1 when no aperture is present
+ * @oem_capabilities: Reserved Xiaomi capability words
+ */
+struct cam_sensor_query_cap_manet {
+	struct cam_sensor_query_cap base;
+	__u32 aperture_slot_id;
+	__u32 oem_capabilities[15];
+} __attribute__((packed));
+
+/**
  * struct cam_csiphy_query_cap - capabilities info for csiphy
  *
  * @slot_info        :  Indicates about the slotId or cell Index
