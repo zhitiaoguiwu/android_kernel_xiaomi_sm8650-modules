@@ -358,6 +358,7 @@ static int cam_ois_apply_settings(struct cam_ois_ctrl_t *o_ctrl,
 				struct cam_sensor_i2c_reg_array *reg =
 					&settings->reg_setting[i];
 
+#ifdef CONFIG_TARGET_PRODUCT_HOUJI
 				if (o_ctrl->opcode.is_littleendian_op &&
 				    o_ctrl->io_master_info.master_type == CCI_MASTER)
 					rc = cam_cci_i2c_poll_le(
@@ -366,6 +367,7 @@ static int cam_ois_apply_settings(struct cam_ois_ctrl_t *o_ctrl,
 						settings->addr_type, settings->data_type,
 						reg->delay);
 				else
+#endif
 					rc = camera_io_dev_poll(&o_ctrl->io_master_info,
 						reg->reg_addr, reg->reg_data, reg->data_mask,
 						settings->addr_type, settings->data_type,
