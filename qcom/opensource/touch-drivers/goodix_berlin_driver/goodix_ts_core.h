@@ -573,6 +573,15 @@ int goodix_manet_read_gesture(struct goodix_ts_core *cd,
 			  struct goodix_manet_gesture_event *event);
 #endif
 
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+int goodix_manet_set_coord_mode(struct goodix_ts_core *cd);
+#else
+static inline int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
+{
+	return 0;
+}
+#endif
+
 /* external module structures */
 enum goodix_ext_priority {
 	EXTMOD_PRIO_RESERVED = 0,

@@ -1525,6 +1525,8 @@ static int goodix_ts_request_handle(struct goodix_ts_core *cd,
 	else
 		ts_info("can not handle request type 0x%x",
 			ts_event->request_code);
+	if (!ret)
+		ret = goodix_manet_set_coord_mode(cd);
 	if (ret)
 		ts_err("failed handle request 0x%x",
 			ts_event->request_code);
@@ -1918,7 +1920,8 @@ static void goodix_ts_esd_work(struct work_struct *work)
 		ts_err("esd check failed");
 		goodix_ts_power_off(cd);
 		usleep_range(5000, 5100);
-		goodix_ts_power_on(cd);
+		if (!goodix_ts_power_on(cd))
+			goodix_manet_set_coord_mode(cd);
 	}
 
 exit:
@@ -2172,9 +2175,9 @@ static int goodix_ts_resume_panel(struct goodix_ts_core *core_data)
 	}
 	mutex_unlock(&goodix_modules.mutex);
 
-	/* reset device or power on*/
-	if (hw_ops->resume)
-		hw_ops->resume(core_data);
+	/* Restore normal reporting only on screen-on, never on entry to doze. */
+	if (hw_ops->resume && !hw_ops->resume(core_data))
+		goodix_manet_set_coord_mode(core_data);
 
 	mutex_lock(&goodix_modules.mutex);
 	if (!list_empty(&goodix_modules.head)) {
@@ -2361,6 +2364,8 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
 	case NOTIFY_FWUPDATE_FAILED:
 		if (hw_ops->read_version(cd, &cd->fw_version))
 			ts_info("failed read fw version info[ignore]");
+		else if (!atomic_read(&cd->suspended))
+			goodix_manet_set_coord_mode(cd);
 		hw_ops->irq_enable(cd, 1);
 		break;
 	default:
@@ -2552,6 +2557,8 @@ skip_to_stage2_init:
 		ret = -EINTR;
 		goto uninit_fw;
 	}
+	/* Keep the input device available for a retry on the next panel resume. */
+	goodix_manet_set_coord_mode(cd);
 #endif
 	/* init other resources */
 	ret = goodix_ts_stage2_init(cd);

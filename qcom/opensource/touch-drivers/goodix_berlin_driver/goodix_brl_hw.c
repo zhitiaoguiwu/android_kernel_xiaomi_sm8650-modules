@@ -477,6 +477,34 @@ static int brl_send_cmd(struct goodix_ts_core *cd,
 	return -EINVAL;
 }
 
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
+{
+	/* GT9916R goodix_htc_enable(0), with manet's report mode 3. */
+	struct goodix_ts_cmd cmds[] = {
+		{ .cmd = 0x90, .len = 5, .data = { 0x00 } },
+		{ .cmd = 0x91, .len = 5, .data = { 0x81 } },
+	};
+	size_t i;
+	int ret;
+
+	if (!of_device_is_compatible(cd->bus->dev->of_node, "xiaomi,manet-spi"))
+		return 0;
+
+	/* brl_send_cmd waits for CMD_ACK_OK before returning success. */
+	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
+		ret = cd->hw_ops->send_cmd(cd, &cmds[i]);
+		if (ret) {
+			ts_err("manet coordinate command %02x %02x failed: %d",
+			       cmds[i].cmd, cmds[i].data[0], ret);
+			return ret;
+		}
+	}
+	pr_info_once("[GTP-INF] manet coordinate commands 90 00 and 91 81 acknowledged\n");
+	return 0;
+}
+#endif
+
 #pragma  pack(1)
 struct goodix_config_head {
 	union {
@@ -1284,24 +1312,39 @@ static int brl_event_handler(struct goodix_ts_core *cd,
 			   pre_buf, pre_read_len);
 	if (ret) {
 		ts_debug("failed get event head data");
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET))
+			pr_warn_once("[GTP] manet event header read failed: %d\n", ret);
 		return ret;
 	}
 
 	if (pre_buf[0] == 0x00) {
 		ts_debug("invalid touch head");
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET))
+			pr_warn_once("[GTP] manet empty event header\n");
 		return -EINVAL;
 	}
 
 	if (checksum_cmp(pre_buf, IRQ_EVENT_HEAD_LEN, CHECKSUM_MODE_U8_LE)) {
 		ts_debug("touch head checksum err[%*ph]",
 				IRQ_EVENT_HEAD_LEN, pre_buf);
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET))
+			pr_warn_once("[GTP] manet event header checksum failed\n");
 		return -EINVAL;
 	}
 
 	event_status = pre_buf[0];
-	if (event_status & GOODIX_TOUCH_EVENT)
-		return goodix_touch_handler(cd, ts_event,
-					    pre_buf, pre_read_len);
+	if (event_status & GOODIX_TOUCH_EVENT) {
+		ret = goodix_touch_handler(cd, ts_event, pre_buf, pre_read_len);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+		if (ret)
+			pr_warn_once("[GTP] manet touch frame rejected, count %u, error %d\n",
+				     pre_buf[2] & 0x0f, ret);
+		else if (ts_event->event_type == EVENT_TOUCH && ts_event->touch_data.touch_num)
+			pr_info_once("[GTP-INF] manet first valid finger frame, count %d\n",
+				     ts_event->touch_data.touch_num);
+#endif
+		return ret;
+	}
 
 	if (event_status & GOODIX_REQUEST_EVENT) {
 		ts_event->event_type = EVENT_REQUEST;
