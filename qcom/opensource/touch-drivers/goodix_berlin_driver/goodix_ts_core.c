@@ -1308,7 +1308,15 @@ static void goodix_manet_sync_mode(struct goodix_ts_core *cd)
 	}
 	if (cd->doze_gestures) {
 		goodix_manet_exit_doze(cd);
-		cd->hw_ops->reset(cd, GOODIX_NORMAL_RESET_DELAY_MS);
+		ret = cd->hw_ops->reset(cd, GOODIX_NORMAL_RESET_DELAY_MS);
+		if (ret) {
+			ts_err("Failed to reset after leaving doze: %d", ret);
+		} else if (gestures) {
+			ret = goodix_manet_enter_doze(cd, gestures);
+			if (!ret)
+				return;
+			ts_err("Failed to rearm doze gestures after reset: %d", ret);
+		}
 	} else {
 		ret = cd->hw_ops->resume(cd);
 		if (!ret)
