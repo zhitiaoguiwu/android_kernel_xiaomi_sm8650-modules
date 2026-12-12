@@ -345,11 +345,11 @@ int xiaomi_touch_sys_remove(void);
 extern struct mutex fod_press_status_mutex;
 int manet_fod_register_notifier(struct notifier_block *nb);
 int manet_fod_unregister_notifier(struct notifier_block *nb);
-void manet_fod_notify_mode(void);
+void manet_fod_notify_mode(int mode);
 bool xiaomi_touch_panel_registered(s8 touch_id);
 void xiaomi_touch_clear_fod_status_locked(void);
-int xiaomi_touch_set_manet_fod_mode(int mode);
-void xiaomi_touch_set_manet_fod_mode_locked(int mode);
+int manet_set_gesture_mode(int mode, int value);
+void manet_reset_gestures_locked(void);
 #endif
 int xiaomi_touch_evdev_init(xiaomi_touch_t *xiaomi_touch);
 void add_input_event_timeline_before_event_time(int type, u64 frame_count, s64 start_time, s64 end_time);

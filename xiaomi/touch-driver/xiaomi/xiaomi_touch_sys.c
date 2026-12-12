@@ -247,7 +247,7 @@ CREATE_ATTR(fod_longpress_gesture_enabled, {
 		if (ret)
 			return ret;
 
-		ret = xiaomi_touch_set_manet_fod_mode(input);
+		ret = manet_set_gesture_mode(DATA_MODE_10, input);
 		if (ret)
 			return ret;
 #else

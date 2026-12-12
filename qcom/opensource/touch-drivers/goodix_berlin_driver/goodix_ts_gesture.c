@@ -223,8 +223,8 @@ static int gsx_gesture_exit(struct goodix_ts_core *cd,
 }
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
-int goodix_manet_read_fod(struct goodix_ts_core *cd,
-			 struct goodix_manet_fod_event *event)
+int goodix_manet_read_gesture(struct goodix_ts_core *cd,
+			 struct goodix_manet_gesture_event *event)
 {
 	const struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
 	u8 buf[18];
@@ -234,15 +234,11 @@ int goodix_manet_read_fod(struct goodix_ts_core *cd,
 	if (ret)
 		goto rearm;
 
-	if (buf[17] >= GOODIX_MAX_TOUCH) {
-		ret = -EINVAL;
-		goto rearm;
-	}
-
 	if (checksum_cmp(buf, 8, CHECKSUM_MODE_U8_LE)) {
 		/* The firmware can leave a cleared header on FOD release. */
-		if (!buf[0] && buf[4] == GOODIX_GESTURE_FOD_UP) {
-			*event = (struct goodix_manet_fod_event) {
+		if (!buf[0] && buf[4] == GOODIX_GESTURE_FOD_UP &&
+		    (cd->doze_gestures & GESTURE_FOD_PRESS) && buf[17] < GOODIX_MAX_TOUCH) {
+			*event = (struct goodix_manet_gesture_event) {
 				.pressed = false,
 				.slot = buf[17],
 			};
@@ -257,8 +253,26 @@ int goodix_manet_read_fod(struct goodix_ts_core *cd,
 		goto rearm;
 	}
 
-	if (buf[4] != GOODIX_GESTURE_FOD_DOWN && buf[4] != GOODIX_GESTURE_FOD_UP) {
+	if (buf[4] == GOODIX_GESTURE_DOUBLE_TAP || buf[4] == GOODIX_GESTURE_SINGLE_TAP) {
+		bool double_tap = buf[4] == GOODIX_GESTURE_DOUBLE_TAP;
+		u8 gesture = double_tap ? GESTURE_DOUBLE_TAP : GESTURE_SINGLE_TAP;
+
+		if (cd->doze_gestures & gesture) {
+			event->key = double_tap ? KEY_WAKEUP : KEY_GOTO;
+			return 0;
+		}
 		ret = -EOPNOTSUPP;
+		goto rearm;
+	}
+
+	if (!(cd->doze_gestures & GESTURE_FOD_PRESS) ||
+	    (buf[4] != GOODIX_GESTURE_FOD_DOWN && buf[4] != GOODIX_GESTURE_FOD_UP)) {
+		ret = -EOPNOTSUPP;
+		goto rearm;
+	}
+
+	if (buf[17] >= GOODIX_MAX_TOUCH) {
+		ret = -EINVAL;
 		goto rearm;
 	}
 
@@ -271,7 +285,7 @@ int goodix_manet_read_fod(struct goodix_ts_core *cd,
 	return 0;
 
 rearm:
-	hw_ops->gesture(cd, GESTURE_FOD_PRESS);
+	hw_ops->gesture(cd, cd->doze_gestures);
 	return ret;
 }
 #endif

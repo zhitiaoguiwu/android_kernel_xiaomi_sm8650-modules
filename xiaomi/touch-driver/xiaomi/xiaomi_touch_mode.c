@@ -69,37 +69,51 @@ int manet_fod_unregister_notifier(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(manet_fod_unregister_notifier);
 
-void manet_fod_notify_mode(void)
+void manet_fod_notify_mode(int mode)
 {
 	/* The controller may report a release from inside its callback. */
-	blocking_notifier_call_chain(&manet_fod_notifiers, DATA_MODE_10, NULL);
+	blocking_notifier_call_chain(&manet_fod_notifiers, mode, NULL);
 }
 
-void xiaomi_touch_set_manet_fod_mode_locked(int mode)
+static bool manet_gesture_supported(int mode)
+{
+	return mode == DATA_MODE_10 || mode == DATA_MODE_11 || mode == DATA_MODE_14;
+}
+
+static void manet_set_mode_locked(int mode, int value)
 {
 	lockdep_assert_held(&fod_press_status_mutex);
 
-	touch_mode[0][DATA_MODE_10][SET_CUR_VALUE] = mode;
-	WRITE_ONCE(touch_mode[0][DATA_MODE_10][GET_CUR_VALUE], mode);
-	if (mode < 1 || mode > 3)
+	touch_mode[0][mode][SET_CUR_VALUE] = value;
+	WRITE_ONCE(touch_mode[0][mode][GET_CUR_VALUE], value);
+	if (mode == DATA_MODE_10 && !value)
 		xiaomi_touch_clear_fod_status_locked();
 }
 
-int xiaomi_touch_set_manet_fod_mode(int mode)
+void manet_reset_gestures_locked(void)
+{
+	manet_set_mode_locked(DATA_MODE_10, 0);
+	manet_set_mode_locked(DATA_MODE_11, 0);
+	manet_set_mode_locked(DATA_MODE_14, 0);
+}
+
+int manet_set_gesture_mode(int mode, int value)
 {
 	int ret = 0;
 
-	if (mode < 0 || mode > 3)
+	if (!manet_gesture_supported(mode))
+		return -EOPNOTSUPP;
+	if (value < 0 || value > (mode == DATA_MODE_10 ? 3 : 1))
 		return -EINVAL;
 
 	mutex_lock(&fod_press_status_mutex);
 	if (xiaomi_touch_panel_registered(0))
-		xiaomi_touch_set_manet_fod_mode_locked(mode);
+		manet_set_mode_locked(mode, value);
 	else
 		ret = -ENODEV;
 	mutex_unlock(&fod_press_status_mutex);
 	if (!ret)
-		manet_fod_notify_mode();
+		manet_fod_notify_mode(mode);
 
 	return ret;
 }
@@ -111,8 +125,11 @@ void driver_update_touch_mode(s8 touch_id, int _touch_mode[DATA_MODE_33], long u
 	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(touch_id);
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
-	if (touch_id == 0 && (update_mode_mask & BIT(DATA_MODE_10)))
-		xiaomi_touch_set_manet_fod_mode(_touch_mode[DATA_MODE_10]);
+	if (touch_id != 0)
+		return;
+	for (i = DATA_MODE_10; i <= DATA_MODE_14; i++)
+		if (update_mode_mask & BIT(i))
+			manet_set_gesture_mode(i, _touch_mode[i]);
 	return;
 #endif
 
@@ -150,7 +167,7 @@ int driver_get_touch_mode(s8 touch_id, int mode)
 }
 EXPORT_SYMBOL_GPL(driver_get_touch_mode);
 
-u8 xiaomi_get_gesture_type(s8 touch_id)
+static u8 touch_gesture_mask(s8 touch_id)
 {
 	u8 tmp_value = 0;
 	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(touch_id);
@@ -176,6 +193,21 @@ u8 xiaomi_get_gesture_type(s8 touch_id)
 	}
 	LOG_INFO("gesture type:%2x\n", tmp_value);
 	return tmp_value;
+}
+
+u8 xiaomi_get_gesture_type(s8 touch_id)
+{
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	u8 mask = 0;
+
+	mutex_lock(&fod_press_status_mutex);
+	if (xiaomi_touch_panel_registered(touch_id))
+		mask = touch_gesture_mask(touch_id);
+	mutex_unlock(&fod_press_status_mutex);
+	return mask;
+#else
+	return touch_gesture_mask(touch_id);
+#endif
 }
 EXPORT_SYMBOL_GPL(xiaomi_get_gesture_type);
 
@@ -798,22 +830,22 @@ static int manet_touch_mode(private_data_t *client, u32 size, unsigned long arg)
 		return -EFAULT;
 	if (READ_ONCE(client->touch_id) != 0 || data.touch_id != 0)
 		return -EINVAL;
-	if (data.mode != DATA_MODE_10)
+	if (!manet_gesture_supported(data.mode))
 		return -EOPNOTSUPP;
 	switch (data.cmd) {
 	case SET_CUR_VALUE:
 		if (data.data_len != 1)
 			return -EINVAL;
-		return xiaomi_touch_set_manet_fod_mode(data.data_buf[0]);
+		return manet_set_gesture_mode(data.mode, data.data_buf[0]);
 	case RESET_MODE:
-		return xiaomi_touch_set_manet_fod_mode(0);
+		return manet_set_gesture_mode(data.mode, 0);
 	case GET_CUR_VALUE:
 		mutex_lock(&fod_press_status_mutex);
 		if (!xiaomi_touch_panel_registered(0)) {
 			mutex_unlock(&fod_press_status_mutex);
 			return -ENODEV;
 		}
-		data.data_buf[0] = driver_get_touch_mode(0, DATA_MODE_10);
+		data.data_buf[0] = driver_get_touch_mode(0, data.mode);
 		mutex_unlock(&fod_press_status_mutex);
 		data.data_len = 1;
 		return copy_to_user((void __user *)arg, &data, sizeof(data)) ? -EFAULT : 0;

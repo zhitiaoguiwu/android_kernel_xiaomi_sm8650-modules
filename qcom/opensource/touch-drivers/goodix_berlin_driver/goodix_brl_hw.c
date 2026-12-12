@@ -333,17 +333,27 @@ int brl_gesture(struct goodix_ts_core *cd, int gesture_type)
 	struct goodix_ts_cmd cmd;
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
-	if (gesture_type == GESTURE_FOD_PRESS) {
-		struct goodix_ts_cmd fod_cmd = {
+	if (gesture_type) {
+		struct goodix_ts_cmd gesture_cmd = {
 			.cmd = GOODIX_GESTURE_CMD,
 			.len = 6,
-			.data = { 0xff, 0xdf },
+			.data = { 0xff, 0 },
 		};
 		int ret;
 
-		ret = cd->hw_ops->send_cmd(cd, &fod_cmd);
+		/* GT9916R uses active-low bits and leaves unused byte 1 zero. */
+		if (gesture_type & GESTURE_DOUBLE_TAP)
+			gesture_cmd.data[0] &= ~BIT(7);
+		if (gesture_type & (GESTURE_SINGLE_TAP | GESTURE_FOD_PRESS)) {
+			gesture_cmd.data[1] = 0xff;
+			if (gesture_type & GESTURE_SINGLE_TAP)
+				gesture_cmd.data[1] &= ~BIT(4);
+			if (gesture_type & GESTURE_FOD_PRESS)
+				gesture_cmd.data[1] &= ~BIT(5);
+		}
+		ret = cd->hw_ops->send_cmd(cd, &gesture_cmd);
 		if (ret)
-			ts_err("failed send FOD gesture cmd: %d", ret);
+			ts_err("failed to send gesture command: %d", ret);
 		return ret;
 	}
 #endif

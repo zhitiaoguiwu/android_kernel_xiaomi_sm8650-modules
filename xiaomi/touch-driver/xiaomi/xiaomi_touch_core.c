@@ -534,7 +534,7 @@ void unregister_touch_panel(s8 touch_id)
 	if (touch_id == 0) {
 		mutex_lock(&fod_press_status_mutex);
 		if (manet_touch_ready)
-			xiaomi_touch_set_manet_fod_mode_locked(0);
+			manet_reset_gestures_locked();
 		xiaomi_touch.panel_register_mask = 0;
 		mutex_unlock(&fod_press_status_mutex);
 	}
@@ -938,9 +938,9 @@ static int xiaomi_touch_remove(struct platform_device *pdev)
 #ifdef CONFIG_TARGET_PRODUCT_MANET
 	mutex_lock(&fod_press_status_mutex);
 	manet_touch_ready = false;
-	xiaomi_touch_set_manet_fod_mode_locked(0);
+	manet_reset_gestures_locked();
 	mutex_unlock(&fod_press_status_mutex);
-	manet_fod_notify_mode();
+	manet_fod_notify_mode(RESET_MODE);
 	xiaomi_touch_operation_remove();
 	xiaomi_touch_sys_remove();
 	return 0;

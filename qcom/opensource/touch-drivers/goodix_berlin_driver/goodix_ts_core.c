@@ -1222,33 +1222,43 @@ static void goodix_manet_report_fod(struct goodix_ts_core *cd, bool pressed)
 
 static void goodix_ts_release_connects(struct goodix_ts_core *cd);
 
-static bool goodix_manet_fod_enabled(struct goodix_ts_core *cd)
+static u8 goodix_manet_gestures(struct goodix_ts_core *cd)
 {
-	int mode = driver_get_touch_mode(0, DATA_MODE_10);
+	u8 gestures = 0;
+	u8 mask;
 
-	return cd->fod_registered && cd->fod_wakeup &&
-		device_may_wakeup(&cd->pdev->dev) && mode >= 1 && mode <= 3;
+	if (!cd->fod_registered || !cd->fod_wakeup || !device_may_wakeup(&cd->pdev->dev))
+		return 0;
+
+	mask = xiaomi_get_gesture_type(0);
+	if (mask & GESTURE_LONGPRESS_EVENT)
+		gestures |= GESTURE_FOD_PRESS;
+	if (mask & GESTURE_SINGLETAP_EVENT)
+		gestures |= GESTURE_SINGLE_TAP;
+	if (mask & GESTURE_DOUBLETAP_EVENT)
+		gestures |= GESTURE_DOUBLE_TAP;
+	return gestures;
 }
 
 static void goodix_manet_exit_doze(struct goodix_ts_core *cd)
 {
 	lockdep_assert_held(&cd->fod_lock);
-	if (!cd->fod_doze)
+	if (!cd->doze_gestures)
 		return;
 
 	cd->hw_ops->irq_enable(cd, false);
 	disable_irq_wake(cd->irq);
-	cd->fod_doze = false;
+	cd->doze_gestures = 0;
 	goodix_ts_release_connects(cd);
 }
 
 /* Called with the IRQ disabled, after a reset when coming from deep sleep. */
-static int goodix_manet_enter_doze(struct goodix_ts_core *cd)
+static int goodix_manet_enter_doze(struct goodix_ts_core *cd, u8 gestures)
 {
 	int ret;
 
 	lockdep_assert_held(&cd->fod_lock);
-	ret = cd->hw_ops->gesture(cd, GESTURE_FOD_PRESS);
+	ret = cd->hw_ops->gesture(cd, gestures);
 	if (ret)
 		return ret;
 
@@ -1258,20 +1268,19 @@ static int goodix_manet_enter_doze(struct goodix_ts_core *cd)
 		cd->hw_ops->irq_enable(cd, false);
 		return ret;
 	}
-	cd->fod_doze = true;
+	cd->doze_gestures = gestures;
 	return 0;
 }
 
 static void goodix_manet_sync_mode(struct goodix_ts_core *cd)
 {
-	bool enabled;
+	u8 gestures;
 	int ret;
 
 	lockdep_assert_held(&cd->fod_lock);
 	if (cd->removing || !cd->fod_registered)
 		return;
 
-	enabled = goodix_manet_fod_enabled(cd);
 	if (!atomic_read(&cd->suspended)) {
 		if (!driver_get_touch_mode(0, DATA_MODE_10)) {
 			mutex_lock(&cd->input_dev->mutex);
@@ -1280,19 +1289,31 @@ static void goodix_manet_sync_mode(struct goodix_ts_core *cd)
 		}
 		return;
 	}
-	if (enabled == cd->fod_doze || !completion_done(&cd->bus_resumed))
+	gestures = goodix_manet_gestures(cd);
+	if (gestures == cd->doze_gestures || !completion_done(&cd->bus_resumed))
 		return;
 
-	if (enabled) {
-		ret = cd->hw_ops->resume(cd);
-		if (!ret)
-			ret = goodix_manet_enter_doze(cd);
-		if (!ret)
+	if (cd->doze_gestures && gestures) {
+		/* Keep the IRQ wake reference while changing the gesture mask. */
+		ret = cd->hw_ops->gesture(cd, gestures);
+		if (!ret) {
+			cd->doze_gestures = gestures;
+			if (!(gestures & GESTURE_FOD_PRESS) && cd->fod_pressed)
+				goodix_ts_release_connects(cd);
 			return;
-		ts_err("Failed to switch from sleep to FOD: %d", ret);
-	} else {
+		}
+		ts_err("Failed to update doze gestures: %d", ret);
+	}
+	if (cd->doze_gestures) {
 		goodix_manet_exit_doze(cd);
 		cd->hw_ops->reset(cd, GOODIX_NORMAL_RESET_DELAY_MS);
+	} else {
+		ret = cd->hw_ops->resume(cd);
+		if (!ret)
+			ret = goodix_manet_enter_doze(cd, gestures);
+		if (!ret)
+			return;
+		ts_err("Failed to switch from sleep to gesture mode: %d", ret);
 	}
 	cd->hw_ops->suspend(cd);
 }
@@ -1312,13 +1333,22 @@ static int goodix_manet_mode_changed(struct notifier_block *nb,
 static void goodix_manet_gesture_irq(struct goodix_ts_core *cd)
 {
 	const struct goodix_ts_board_data *board = &cd->board_data;
-	struct goodix_manet_fod_event event;
+	struct goodix_manet_gesture_event event = {};
 	struct input_dev *dev = cd->input_dev;
 	u32 x, y;
 
 	lockdep_assert_held(&cd->fod_lock);
-	if (goodix_manet_read_fod(cd, &event))
+	if (goodix_manet_read_gesture(cd, &event))
 		return;
+
+	if (event.key) {
+		input_report_key(dev, event.key, 1);
+		input_sync(dev);
+		input_report_key(dev, event.key, 0);
+		input_sync(dev);
+		cd->hw_ops->gesture(cd, cd->doze_gestures);
+		return;
+	}
 
 	x = (u32)event.x * board->resolution_factor;
 	y = (u32)event.y * board->resolution_factor;
@@ -2009,6 +2039,9 @@ static int goodix_ts_suspend_panel(struct goodix_ts_core *core_data)
 {
 	struct goodix_ext_module *ext_module, *next;
 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	u8 gestures;
+#endif
 	int ret;
 
 	if (core_data->init_stage < CORE_INIT_STAGE2 ||
@@ -2047,11 +2080,12 @@ static int goodix_ts_suspend_panel(struct goodix_ts_core *core_data)
 
 	/* enter sleep mode or power off */
 #ifdef CONFIG_TARGET_PRODUCT_MANET
-	if (goodix_manet_fod_enabled(core_data)) {
-		ret = goodix_manet_enter_doze(core_data);
+	gestures = goodix_manet_gestures(core_data);
+	if (gestures) {
+		ret = goodix_manet_enter_doze(core_data, gestures);
 		if (!ret)
 			goto out;
-		ts_err("Failed to arm FOD, entering normal sleep: %d", ret);
+		ts_err("Failed to arm gestures, entering normal sleep: %d", ret);
 	}
 #endif
 	if (hw_ops->suspend)
@@ -2099,7 +2133,7 @@ static int goodix_ts_resume_panel(struct goodix_ts_core *core_data)
 	ts_info("Resume start");
 	atomic_set(&core_data->suspended, 0);
 #ifdef CONFIG_TARGET_PRODUCT_MANET
-	if (core_data->fod_doze)
+	if (core_data->doze_gestures)
 		goodix_manet_exit_doze(core_data);
 	else
 #endif
@@ -2738,7 +2772,7 @@ static irqreturn_t  goodix_irq_handler(int irq, void *data)
 		goto relax;
 	mutex_lock(&core_data->fod_lock);
 	if (!core_data->removing && completion_done(&core_data->bus_resumed)) {
-		if (core_data->fod_doze)
+		if (core_data->doze_gestures)
 			goodix_manet_gesture_irq(core_data);
 		else if (!atomic_read(&core_data->suspended))
 			goodix_ts_threadirq_func(irq, data);

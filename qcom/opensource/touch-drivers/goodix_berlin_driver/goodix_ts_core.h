@@ -488,7 +488,8 @@ struct goodix_ic_config {
 };
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
-struct goodix_manet_fod_event {
+struct goodix_manet_gesture_event {
+	u16 key;
 	bool pressed;
 	u8 slot;
 	u8 overlap;
@@ -515,7 +516,7 @@ struct goodix_ts_core {
 	bool fod_registered;
 	bool fod_pressed;
 	bool panel_suspended;
-	bool fod_doze;
+	u8 doze_gestures;
 	bool fod_wakeup;
 	bool removing;
 #endif
@@ -568,8 +569,8 @@ struct goodix_ts_core {
 };
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
-int goodix_manet_read_fod(struct goodix_ts_core *cd,
-			  struct goodix_manet_fod_event *event);
+int goodix_manet_read_gesture(struct goodix_ts_core *cd,
+			  struct goodix_manet_gesture_event *event);
 #endif
 
 /* external module structures */
