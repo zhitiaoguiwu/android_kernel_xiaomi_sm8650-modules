@@ -477,8 +477,9 @@ static int goodix_fw_version_compare(struct fw_update_ctrl *fwu_ctrl)
 	if (fwu_ctrl->ic_config && fwu_ctrl->ic_config->len > 0) {
 		file_cfg_id =
 			goodix_get_file_config_id(fwu_ctrl->ic_config->data);
-		goodix_reg_read(config_id_reg,
-			(u8 *)&ic_cfg_id, sizeof(ic_cfg_id));
+		ret = goodix_reg_read(config_id_reg, (u8 *)&ic_cfg_id, sizeof(ic_cfg_id));
+		if (ret && IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET))
+			return ret;
 		if (ic_cfg_id != file_cfg_id) {
 			ts_info("ic_cfg_id:0x%x != file_cfg_id:0x%x",
 				ic_cfg_id, file_cfg_id);
@@ -949,6 +950,15 @@ int goodix_fw_update_proc(struct fw_update_ctrl *fwu_ctrl)
 
 	if (!(fwu_ctrl->mode & UPDATE_MODE_FORCE)) {
 		ret = goodix_fw_version_compare(fwu_ctrl);
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+		/* Only skip the ISP reset when both the firmware and config match. */
+		if (ret == COMPARE_EQUAL && fwu_ctrl->ic_config && fwu_ctrl->ic_config->len > 0 &&
+		    of_device_is_compatible(fwu_ctrl->core_data->bus->dev->of_node,
+					    "xiaomi,manet-spi")) {
+			ts_info("manet firmware and config match, skipping update");
+			return 0;
+		}
+#endif
 		ts_info("need to upgrade");
 	}
 
