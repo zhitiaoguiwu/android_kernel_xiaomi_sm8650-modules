@@ -3269,12 +3269,33 @@ static int wm_halo_apply_default(struct snd_soc_dapm_widget *w)
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct wm_adsp *dsps = snd_soc_component_get_drvdata(component);
 	struct wm_adsp *dsp = &dsps[w->shift];
-	int ret, val;
+	__be32 val = cpu_to_be32(30);
+	int ret;
 
 	adsp_dbg(dsp, "%s:\n", __func__);
 
-	val = cpu_to_be32(30);
-	ret = cs35l43_wm_adsp_write_ctl(dsp, "CAL_AMBIENT", WMFW_ADSP2_XM, CS35L43_ALG_ID_PROTECT_LITE, (void *)&val, sizeof(__be32));
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MANET) && !dsp->running) {
+		struct wm_coeff_ctl *ctl;
+
+		/*
+		 * The preload switch holds controls_rwsem, so the worker
+		 * cannot register the ALSA control yet. Cache the default
+		 * for wm_coeff_sync_controls() before starting the DSP.
+		 */
+		ctl = wm_adsp_get_ctl(dsp, "CAL_AMBIENT", WMFW_ADSP2_XM,
+				      CS35L43_ALG_ID_PROTECT_LITE);
+		if (!ctl || !ctl->enabled || ctl->len != sizeof(val) ||
+		    ctl->subname_len != sizeof("CAL_AMBIENT") - 1)
+			ret = -EINVAL;
+		else
+			ret = wm_coeff_write_ctrl(ctl, &val, sizeof(val));
+		if (ret)
+			adsp_err(dsp, "Failed to cache CAL_AMBIENT: %d\n", ret);
+		return ret;
+	}
+
+	ret = cs35l43_wm_adsp_write_ctl(dsp, "CAL_AMBIENT", WMFW_ADSP2_XM,
+					CS35L43_ALG_ID_PROTECT_LITE, &val, sizeof(val));
 	if (ret)
 		adsp_dbg(dsp, "%s: Write CAL_AMBIENT, ret=%d\n", __func__, ret);
 
