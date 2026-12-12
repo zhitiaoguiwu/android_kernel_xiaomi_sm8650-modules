@@ -1194,6 +1194,8 @@ static void goodix_ts_report_pen(struct input_dev *dev,
 }
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
+#define MANET_FOD_OVERLAP_MAX 100
+
 static void goodix_manet_report_fod(struct goodix_ts_core *cd, bool pressed)
 {
 	struct input_dev *dev = cd->input_dev;
@@ -1364,9 +1366,11 @@ static void goodix_manet_gesture_irq(struct goodix_ts_core *cd)
 		goto out;
 
 	input_report_key(dev, BTN_TOUCH, event.pressed);
+	input_report_key(dev, BTN_TOOL_FINGER, event.pressed);
 	input_mt_slot(dev, event.slot);
 	input_mt_report_slot_state(dev, MT_TOOL_FINGER, event.pressed);
 	if (event.pressed) {
+		event.overlap = min_t(u8, event.overlap, MANET_FOD_OVERLAP_MAX);
 		input_report_abs(dev, ABS_MT_POSITION_X, x);
 		input_report_abs(dev, ABS_MT_POSITION_Y, y);
 		input_report_abs(dev, ABS_MT_WIDTH_MAJOR, event.overlap);
@@ -1459,7 +1463,7 @@ static void goodix_ts_report_finger(struct input_dev *dev,
 		fod_pressed = fod_mode >= 1 && fod_mode <= 3;
 	}
 	goodix_manet_report_fod(cd, fod_pressed);
-	overlap = fod_pressed ? touch_data->fod_overlap : 0;
+	overlap = cd->fod_pressed ? min_t(u8, touch_data->fod_overlap, MANET_FOD_OVERLAP_MAX) : 0;
 #endif
 
 	for (i = 0; i < GOODIX_MAX_TOUCH; i++) {
@@ -1491,6 +1495,9 @@ static void goodix_ts_report_finger(struct input_dev *dev,
 		}
 	}
 
+#ifdef CONFIG_TARGET_PRODUCT_MANET
+	input_report_key(dev, BTN_TOOL_FINGER, touch_num > 0);
+#endif
 	input_report_key(dev, BTN_TOUCH, touch_num > 0 ? 1 : 0);
 	input_sync(dev);
 
@@ -1796,8 +1803,8 @@ static int goodix_ts_input_dev_config(struct goodix_ts_core *core_data)
 	input_set_capability(input_dev, EV_KEY, KEY_GOTO);
 #ifdef CONFIG_TARGET_PRODUCT_MANET
 	input_set_capability(input_dev, EV_KEY, BTN_INFO);
-	input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR, 0, U8_MAX, 0, 0);
-	input_set_abs_params(input_dev, ABS_MT_WIDTH_MINOR, 0, U8_MAX, 0, 0);
+	input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR, 0, MANET_FOD_OVERLAP_MAX, 0, 0);
+	input_set_abs_params(input_dev, ABS_MT_WIDTH_MINOR, 0, MANET_FOD_OVERLAP_MAX, 0, 0);
 #endif
 
 	r = input_register_device(input_dev);
@@ -2016,6 +2023,7 @@ static void goodix_ts_release_connects(struct goodix_ts_core *core_data)
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
 	goodix_manet_report_fod(core_data, false);
+	input_report_key(input_dev, BTN_TOOL_FINGER, 0);
 #endif
 
 	for (i = 0; i < GOODIX_MAX_TOUCH; i++) {
