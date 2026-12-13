@@ -20,6 +20,7 @@
 #include "dsi_parser.h"
 #include "internals.h"
 #include "sde_connector.h"
+#include "sde_encoder_phys.h"
 #include "sde_trace.h"
 #include "mi_dsi_panel.h"
 #include "mi_disp_feature.h"
@@ -3644,8 +3645,24 @@ int mi_dsi_panel_set_lhbm_0size_locked(struct dsi_panel *panel)
 	return rc;
 }
 
-int mi_dsi_panel_set_lhbm_fod_locked(struct dsi_panel *panel,
-		struct disp_feature_ctl *ctl)
+/* Keep the DBV preparation before VBlank and the DBI restore after OFF. */
+static int mi_dsi_panel_tx_lhbm_off(struct dsi_panel *panel,
+		enum dsi_cmd_set_type type, struct drm_encoder *encoder)
+{
+	int rc;
+
+	if (encoder) {
+		rc = sde_encoder_wait_for_event(encoder, MSM_ENC_VBLANK);
+		if (rc)
+			DISP_WARN("LHBM off VBlank wait failed: %d\n", rc);
+	}
+
+	/* A missed VBlank must not leave the high brightness spot enabled. */
+	return dsi_panel_tx_cmd_set(panel, type);
+}
+
+static int mi_dsi_panel_apply_lhbm_locked(struct dsi_panel *panel,
+		struct disp_feature_ctl *ctl, struct drm_encoder *encoder)
 {
 	int rc = 0;
 	int update_bl_lvl = 0;
@@ -3682,7 +3699,7 @@ int mi_dsi_panel_set_lhbm_fod_locked(struct dsi_panel *panel,
 			lhbm_type = DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_HBM;
 			mi_dsi_update_51_mipi_cmd(panel, lhbm_type,
 					mi_cfg->last_bl_level);
-			rc = dsi_panel_tx_cmd_set(panel, lhbm_type);
+			rc = mi_dsi_panel_tx_lhbm_off(panel, lhbm_type, encoder);
 		} else if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == N3_PANEL_PA &&
 			mi_cfg->lhbm_gxzw &&
 			mi_cfg->feature_val[DISP_FEATURE_FP_STATUS] != AUTH_STOP) {
@@ -3698,7 +3715,7 @@ int mi_dsi_panel_set_lhbm_fod_locked(struct dsi_panel *panel,
 			if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == N16T_PANEL_PC) {
 				mi_dsi_panel_update_lhbm_param_N16T_PC(panel, lhbm_type, update_bl_lvl);
 			}
-			rc = dsi_panel_tx_cmd_set(panel, lhbm_type);
+			rc = mi_dsi_panel_tx_lhbm_off(panel, lhbm_type, encoder);
 			mi_cfg->lhbm_0size_on = false;
 
 			mi_cfg->dimming_state = STATE_DIM_RESTORE;
@@ -3771,7 +3788,7 @@ int mi_dsi_panel_set_lhbm_fod_locked(struct dsi_panel *panel,
 			mi_dsi_panel_update_lhbm_param_N16T_PC(panel, lhbm_type, update_bl_lvl);
 		}
 		DISP_INFO("LOCAL_HBM_OFF_TO_NORMAL\n");
-		rc = dsi_panel_tx_cmd_set(panel, lhbm_type);
+		rc = mi_dsi_panel_tx_lhbm_off(panel, lhbm_type, encoder);
 		mi_cfg->lhbm_0size_on = false;
 		if (mi_cfg->need_fod_animal_in_normal)
 			panel->mi_cfg.aod_to_normal_statue = true;
@@ -3797,7 +3814,8 @@ int mi_dsi_panel_set_lhbm_fod_locked(struct dsi_panel *panel,
 			mi_dsi_panel_update_lhbm_param_N16T_PC(panel, lhbm_type, update_bl_lvl);
 		}
 		DISP_INFO("LOCAL_HBM_OFF_TO_NORMAL\n");
-		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL);
+		rc = mi_dsi_panel_tx_lhbm_off(panel,
+				DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL, encoder);
 		panel->mi_cfg.lhbm_0size_on = false;
 
 		/*mi_dsi_update_backlight_in_aod will change 51's value */
@@ -4148,6 +4166,89 @@ int mi_dsi_panel_set_lhbm_fod_locked(struct dsi_panel *panel,
 	return rc;
 }
 
+void mi_dsi_panel_cancel_lhbm_off_locked(struct dsi_panel *panel)
+{
+	struct mi_dsi_panel_cfg *cfg = &panel->mi_cfg;
+
+	if (!cfg->lhbm_off_pending)
+		return;
+
+	lockdep_assert_held(&panel->panel_lock);
+	WRITE_ONCE(cfg->lhbm_off_pending, false);
+	cancel_delayed_work(cfg->lhbm_off_timeout);
+}
+
+int mi_dsi_panel_set_lhbm_fod_locked(struct dsi_panel *panel,
+		struct disp_feature_ctl *ctl)
+{
+	struct mi_dsi_panel_cfg *cfg;
+	int rc;
+
+	if (!panel || !ctl || ctl->feature_id != DISP_FEATURE_LOCAL_HBM)
+		return -EINVAL;
+
+	cfg = &panel->mi_cfg;
+	if (!cfg->lhbm_off_sync_te) {
+		rc = mi_dsi_panel_apply_lhbm_locked(panel, ctl, NULL);
+		cfg->feature_val[DISP_FEATURE_LOCAL_HBM] = ctl->feature_val;
+		return rc;
+	}
+
+	lockdep_assert_held(&panel->panel_lock);
+	if (ctl->feature_val < 0 || ctl->feature_val >= LOCAL_HBM_MAX)
+		return -EINVAL;
+	if (!panel->panel_initialized || !panel->cur_mode || !panel->cur_mode->priv_info ||
+	    atomic_read(&panel->esd_recovery_pending) || !cfg->lhbm_off_timeout)
+		return -ENODEV;
+
+	/* Publish the latest exit mode without extending the first deadline. */
+	switch (ctl->feature_val) {
+	case LOCAL_HBM_OFF_TO_NORMAL:
+	case LOCAL_HBM_OFF_TO_NORMAL_BACKLIGHT:
+	case LOCAL_HBM_OFF_TO_NORMAL_BACKLIGHT_RESTORE:
+		cfg->feature_val[DISP_FEATURE_LOCAL_HBM] = ctl->feature_val;
+		WRITE_ONCE(cfg->lhbm_off_pending, true);
+		queue_delayed_work(system_wq, cfg->lhbm_off_timeout,
+				msecs_to_jiffies(DEFAULT_KICKOFF_TIMEOUT_MS));
+		return 0;
+	default:
+		/* A new press or explicit LP command supersedes a queued OFF. */
+		rc = mi_dsi_panel_apply_lhbm_locked(panel, ctl, NULL);
+		if (!rc) {
+			mi_dsi_panel_cancel_lhbm_off_locked(panel);
+			cfg->feature_val[DISP_FEATURE_LOCAL_HBM] = ctl->feature_val;
+		}
+		return rc;
+	}
+}
+
+void mi_dsi_panel_flush_lhbm_off_locked(struct dsi_panel *panel,
+		struct drm_encoder *encoder)
+{
+	struct mi_dsi_panel_cfg *cfg = &panel->mi_cfg;
+	struct disp_feature_ctl ctl = { .feature_id = DISP_FEATURE_LOCAL_HBM };
+	int rc;
+
+	lockdep_assert_held(&panel->panel_lock);
+	if (!cfg->lhbm_off_pending)
+		return;
+
+	WRITE_ONCE(cfg->lhbm_off_pending, false);
+	if (encoder)
+		cancel_delayed_work(cfg->lhbm_off_timeout);
+	if (!panel->panel_initialized || !panel->cur_mode || !panel->cur_mode->priv_info ||
+	    atomic_read(&panel->esd_recovery_pending))
+		return;
+
+	ctl.feature_val = cfg->feature_val[DISP_FEATURE_LOCAL_HBM];
+	DISP_INFO("LHBM off %s mode=%d dbv=%u fps=%u\n",
+			encoder ? "pre_kickoff" : "kickoff timeout", ctl.feature_val,
+			cfg->last_bl_level, panel->cur_mode->timing.refresh_rate);
+	rc = mi_dsi_panel_apply_lhbm_locked(panel, &ctl, encoder);
+	if (rc)
+		DISP_ERROR("LHBM off failed: %d\n", rc);
+}
+
 int mi_dsi_panel_aod_to_normal_optimize_locked(struct dsi_panel *panel,
 		bool enable)
 {
@@ -4442,7 +4543,6 @@ int mi_dsi_panel_set_disp_param(struct dsi_panel *panel, struct disp_feature_ctl
 		break;
 	case DISP_FEATURE_LOCAL_HBM:
 		rc = mi_dsi_panel_set_lhbm_fod_locked(panel, ctl);
-		mi_cfg->feature_val[DISP_FEATURE_LOCAL_HBM] = ctl->feature_val;
 		break;
 	case DISP_FEATURE_SENSOR_LUX:
 		DISP_DEBUG("DISP_FEATURE_SENSOR_LUX=%d\n", ctl->feature_val);

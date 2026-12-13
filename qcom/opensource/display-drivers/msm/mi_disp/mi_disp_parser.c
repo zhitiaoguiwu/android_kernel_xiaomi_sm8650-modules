@@ -105,6 +105,14 @@ static void mi_dsi_panel_parse_lhbm_config(struct dsi_panel *panel)
 	if (mi_cfg->local_hbm_enabled)
 		DISP_INFO("local hbm feature enabled\n");
 
+	mi_cfg->lhbm_off_sync_te = mi_cfg->local_hbm_enabled &&
+		panel->type && !strcmp(panel->type, "primary") &&
+		mi_get_panel_id(mi_cfg->mi_panel_id) == N11U_PANEL_PA &&
+		utils->read_bool(utils->data, "mi,lhbm-off-need-sync-te");
+	mi_cfg->lhbm_off_pending = false;
+	if (mi_cfg->lhbm_off_sync_te)
+		DISP_INFO("LHBM off sync with TE enabled\n");
+
 	rc = utils->read_u32(utils->data, "mi,local-hbm-ui-ready-delay-num-frame",
 			&mi_cfg->lhbm_ui_ready_delay_frame);
 	if (rc)

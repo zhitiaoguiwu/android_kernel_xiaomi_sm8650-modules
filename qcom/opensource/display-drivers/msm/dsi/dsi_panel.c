@@ -6296,6 +6296,7 @@ int dsi_panel_enable(struct dsi_panel *panel)
 
 	panel->panel_initialized = true;
 #ifdef MI_DISPLAY_MODIFY
+	mi_dsi_panel_cancel_lhbm_off_locked(panel);
 	panel->mi_cfg.panel_state = PANEL_STATE_ON;
 	panel->mi_cfg.nedd_auto_update_gamma = false;
 	panel->mi_cfg.first_timing_switch = true;
@@ -6380,6 +6381,9 @@ int dsi_panel_pre_disable(struct dsi_panel *panel)
 
 	mutex_lock(&panel->panel_lock);
 
+#ifdef MI_DISPLAY_MODIFY
+	mi_dsi_panel_cancel_lhbm_off_locked(panel);
+#endif
 	if (gpio_is_valid(panel->bl_config.en_gpio))
 		gpio_set_value_cansleep(panel->bl_config.en_gpio, 0);
 
@@ -6447,6 +6451,7 @@ int dsi_panel_disable(struct dsi_panel *panel)
 	mi_cfg->feature_val[DISP_FEATURE_HBM] = FEATURE_OFF;
 	mi_cfg->feature_val[DISP_FEATURE_HBM_FOD] = FEATURE_OFF;
 	mi_cfg->feature_val[DISP_FEATURE_LOCAL_HBM] = LOCAL_HBM_OFF_TO_NORMAL;
+	mi_dsi_panel_cancel_lhbm_off_locked(panel);
 	mi_cfg->feature_val[DISP_FEATURE_FLAT_MODE] = FEATURE_OFF;
 	mi_cfg->dimming_state = STATE_NONE;
 	mi_cfg->in_fod_calibration = false;

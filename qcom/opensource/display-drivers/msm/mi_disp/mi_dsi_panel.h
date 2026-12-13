@@ -47,6 +47,7 @@ enum dbv_Interval {
 };
 
 struct dsi_panel;
+struct drm_encoder;
 
 enum backlight_dimming_state {
 	STATE_NONE,
@@ -150,6 +151,9 @@ struct mi_dsi_panel_cfg {
 
 	/* Local HBM */
 	bool local_hbm_enabled;
+	bool lhbm_off_sync_te;
+	bool lhbm_off_pending; /* Protected by panel_lock */
+	struct delayed_work *lhbm_off_timeout; /* Owned by disp_lhbm_fod */
 	u32 lhbm_ui_ready_delay_frame;
 	u32 lhbm_lbl_mode_threshold;
 	u32 lhbm_hbm_mode_threshold;
@@ -318,6 +322,9 @@ int mi_dsi_update_switch_cmd_N3(struct dsi_panel *panel,
 
 int mi_dsi_panel_set_lhbm_fod_locked(struct dsi_panel *panel,
 			struct disp_feature_ctl *ctl);
+void mi_dsi_panel_flush_lhbm_off_locked(struct dsi_panel *panel,
+		struct drm_encoder *encoder);
+void mi_dsi_panel_cancel_lhbm_off_locked(struct dsi_panel *panel);
 
 int mi_dsi_panel_parse_2F26reg_gamma_config(struct dsi_panel *panel,
 			struct dsi_display_mode *mode);

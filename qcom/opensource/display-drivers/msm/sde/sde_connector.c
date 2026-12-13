@@ -1149,6 +1149,16 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 #endif
 #endif
 
+#ifdef MI_DISPLAY_MODIFY
+	/* Consume the latest OFF before the DSI kickoff, after any flat change. */
+	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI && c_conn->encoder &&
+	    display->panel && READ_ONCE(display->panel->mi_cfg.lhbm_off_pending)) {
+		dsi_panel_acquire_panel_lock(display->panel);
+		mi_dsi_panel_flush_lhbm_off_locked(display->panel, c_conn->encoder);
+		dsi_panel_release_panel_lock(display->panel);
+	}
+#endif
+
 	rc = c_conn->ops.pre_kickoff(connector, c_conn->display, &params);
 
 	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
@@ -1366,6 +1376,14 @@ void sde_connector_destroy(struct drm_connector *connector)
 	}
 
 	c_conn = to_sde_connector(connector);
+
+#ifdef MI_DISPLAY_MODIFY
+	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI && c_conn->display) {
+		struct dsi_display *display = c_conn->display;
+
+		mi_disp_lhbm_off_stop(display->panel);
+	}
+#endif
 
 	/* cancel if any pending esd work */
 	sde_connector_schedule_status_work(connector, false);

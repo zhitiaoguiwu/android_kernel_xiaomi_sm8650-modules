@@ -56,6 +56,35 @@ bool mi_disp_lhbm_fod_enabled(struct dsi_panel *panel)
 	return panel ? panel->mi_cfg.local_hbm_enabled : false;
 }
 
+/* A static screen may not produce another pre_kickoff after finger-up. */
+static void mi_disp_lhbm_off_timeout(struct work_struct *work)
+{
+	struct disp_lhbm_fod *fod = container_of(to_delayed_work(work),
+			struct disp_lhbm_fod, off_timeout);
+	struct dsi_display *display = fod->display;
+	struct dsi_panel *panel = display->panel;
+	struct sde_kms *kms;
+
+	if (!READ_ONCE(panel->mi_cfg.lhbm_off_pending))
+		return;
+
+	kms = dsi_display_get_kms(display);
+	if (!kms || sde_kms_is_suspend_blocked(display->drm_dev))
+		return;
+
+	sde_vm_lock(kms);
+	if (sde_vm_owns_hw(kms)) {
+		mutex_lock(&panel->panel_lock);
+		/* A later press/release may have rearmed this work while we waited. */
+		if (!delayed_work_pending(&fod->off_timeout) &&
+		    !sde_kms_is_suspend_blocked(display->drm_dev) &&
+		    atomic_read(&fod->allow_tx_lhbm))
+			mi_dsi_panel_flush_lhbm_off_locked(panel, NULL);
+		mutex_unlock(&panel->panel_lock);
+	}
+	sde_vm_unlock(kms);
+}
+
 int mi_disp_lhbm_fod_thread_create(struct disp_feature *df, int disp_id)
 {
 	int ret = 0;
@@ -108,6 +137,13 @@ int mi_disp_lhbm_fod_thread_create(struct disp_feature *df, int disp_id)
 	/* set realtime priority */
 	sched_set_fifo(lhbm_fod->fod_thread);
 
+	if (display->panel->mi_cfg.lhbm_off_sync_te) {
+		INIT_DELAYED_WORK(&lhbm_fod->off_timeout, mi_disp_lhbm_off_timeout);
+		mutex_lock(&display->panel->panel_lock);
+		display->panel->mi_cfg.lhbm_off_timeout = &lhbm_fod->off_timeout;
+		mutex_unlock(&display->panel->panel_lock);
+	}
+
 	g_lhbm_fod[disp_id] = lhbm_fod;
 
 	DISP_INFO("create disp_lhbm_fod:%d kthread success\n", disp_id);
@@ -117,6 +153,23 @@ int mi_disp_lhbm_fod_thread_create(struct disp_feature *df, int disp_id)
 error:
 	kfree(lhbm_fod);
 	return ret;
+}
+
+/* Stop new submissions before the connector and its KMS resources go away. */
+void mi_disp_lhbm_off_stop(struct dsi_panel *panel)
+{
+	struct delayed_work *timeout;
+
+	if (!panel || !panel->mi_cfg.lhbm_off_sync_te)
+		return;
+
+	mutex_lock(&panel->panel_lock);
+	mi_dsi_panel_cancel_lhbm_off_locked(panel);
+	timeout = panel->mi_cfg.lhbm_off_timeout;
+	panel->mi_cfg.lhbm_off_timeout = NULL;
+	mutex_unlock(&panel->panel_lock);
+	if (timeout)
+		cancel_delayed_work_sync(timeout);
 }
 
 int mi_disp_lhbm_fod_thread_destroy(struct disp_feature *df, int disp_id)
@@ -131,6 +184,7 @@ int mi_disp_lhbm_fod_thread_destroy(struct disp_feature *df, int disp_id)
 
 	lhbm_fod = df->d_display[disp_id].lhbm_fod_ptr;
 	if (lhbm_fod) {
+		mi_disp_lhbm_off_stop(lhbm_fod->display->panel);
 		if (lhbm_fod->fod_thread) {
 			kthread_stop(lhbm_fod->fod_thread);
 			lhbm_fod->fod_thread = NULL;
@@ -373,7 +427,6 @@ static int mi_disp_lhbm_fod_set_disp_param(struct disp_lhbm_fod *lhbm_fod, u32 l
 
 	atomic_set(&lhbm_fod->target_brightness, lhbm_value);
 	rc = mi_dsi_panel_set_lhbm_fod_locked(panel, &ctl);
-	mi_cfg->feature_val[DISP_FEATURE_LOCAL_HBM] = ctl.feature_val;
 	mutex_unlock(&panel->panel_lock);
 
 end:
@@ -433,7 +486,10 @@ static int mi_disp_lhbm_fod_thread_fn(void *arg)
 
 	while (!kthread_should_stop()) {
 		rc = wait_event_interruptible(lhbm_fod->fod_pending_wq,
+				kthread_should_stop() ||
 				mi_disp_lhbm_fod_thread_should_wake(lhbm_fod));
+		if (kthread_should_stop())
+			break;
 		if (rc) {
 			/* Some event woke us up */
 			DISP_WARN("wait_event_interruptible rc = %d\n", rc);
@@ -583,7 +639,6 @@ int mi_disp_update_0size_lhbm_info(struct dsi_panel *panel)
 			ctl.feature_id = DISP_FEATURE_LOCAL_HBM;
 			ctl.feature_val = LOCAL_HBM_OFF_TO_NORMAL_BACKLIGHT;
 			rc = mi_dsi_panel_set_lhbm_fod_locked(panel, &ctl);
-			panel->mi_cfg.feature_val[DISP_FEATURE_LOCAL_HBM] = ctl.feature_val;
 			mi_cfg->lhbm_0size_on = false;
 			DISP_DEBUG("gxzw quit,0 size lhbm off to normal,last_bl_level[%d]\n",mi_cfg->last_bl_level);
 		}

@@ -10,6 +10,7 @@
 #include <linux/types.h>
 #include <linux/wait.h>
 #include <linux/kthread.h>
+#include <linux/workqueue.h>
 #include <linux/atomic.h>
 
 #include "dsi_panel.h"
@@ -46,6 +47,7 @@ struct disp_lhbm_fod {
 	struct dsi_display *display;
 
 	struct task_struct *fod_thread;
+	struct delayed_work off_timeout;
 	wait_queue_head_t fod_pending_wq;
 
 	struct list_head event_list;
@@ -69,6 +71,7 @@ bool is_local_hbm(int disp_id);
 bool mi_disp_lhbm_fod_enabled(struct dsi_panel *panel);
 int mi_disp_lhbm_fod_thread_create(struct disp_feature *df, int disp_id);
 int mi_disp_lhbm_fod_thread_destroy(struct disp_feature *df, int disp_id);
+void mi_disp_lhbm_off_stop(struct dsi_panel *panel);
 struct disp_lhbm_fod *mi_get_disp_lhbm_fod(int disp_id);
 int mi_disp_lhbm_fod_allow_tx_lhbm(struct dsi_display *display, bool enable);
 int mi_disp_lhbm_fod_update_layer_state(struct dsi_display *display,
