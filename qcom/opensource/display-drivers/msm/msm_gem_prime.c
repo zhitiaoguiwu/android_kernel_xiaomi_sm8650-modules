@@ -218,8 +218,9 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 
 	attach = dma_buf_attach(dma_buf, attach_dev);
 	if (IS_ERR(attach)) {
-		DRM_ERROR("dma_buf_attach failure, err=%ld\n", PTR_ERR(attach));
-		return ERR_CAST(attach);
+		ret = PTR_ERR(attach);
+		DRM_ERROR("dma_buf_attach failure, err=%d\n", ret);
+		goto fail_put;
 	}
 
 	/*

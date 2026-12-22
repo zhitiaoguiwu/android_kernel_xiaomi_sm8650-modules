@@ -451,10 +451,14 @@ static int msm_gem_get_iova_locked(struct drm_gem_object *obj,
 	if (!vma) {
 		struct page **pages;
 		struct dma_buf *dmabuf;
+		struct dma_buf_attachment *new_attach;
 		bool reattach = false;
-		unsigned long dma_map_attrs;
 
-		if ((dev && obj->import_attach) &&
+		/* Direct scanout uses msm_gem_get_dma_addr() without an IOVA. */
+		if (obj->import_attach && (!aspace || !aspace->domain_attached || !dev))
+			return -EINVAL;
+
+		if (obj->import_attach &&
 				((dev != obj->import_attach->dev) ||
 				msm_obj->obj_dirty)) {
 
@@ -469,31 +473,28 @@ static int msm_gem_get_iova_locked(struct drm_gem_object *obj,
 			}
 
 			dmabuf = obj->import_attach->dmabuf;
-			dma_map_attrs = obj->import_attach->dma_map_attrs;
 
 			DRM_DEBUG("detach nsec-dev:%pK attach sec-dev:%pK\n",
 					obj->import_attach->dev, dev);
 			SDE_EVT32(obj->import_attach->dev, dev, msm_obj->sgt,
 					 msm_obj->obj_dirty);
 
-			if (msm_obj->sgt)
+			/* Keep the old attachment valid if the replacement fails. */
+			new_attach = dma_buf_attach(dmabuf, dev);
+			if (IS_ERR(new_attach)) {
+				DRM_ERROR("dma_buf_attach failure, err=%ld\n",
+						PTR_ERR(new_attach));
+				return PTR_ERR(new_attach);
+			}
+			new_attach->dma_map_attrs |= obj->import_attach->dma_map_attrs;
+
+			if (msm_obj->sgt) {
 				dma_buf_unmap_attachment(obj->import_attach,
 					msm_obj->sgt, DMA_BIDIRECTIONAL);
-			dma_buf_detach(dmabuf, obj->import_attach);
-
-			obj->import_attach = dma_buf_attach(dmabuf, dev);
-			if (IS_ERR(obj->import_attach)) {
-				DRM_ERROR("dma_buf_attach failure, err=%ld\n",
-						PTR_ERR(obj->import_attach));
-				ret = PTR_ERR(obj->import_attach);
-				return ret;
+				msm_obj->sgt = NULL;
 			}
-			/*
-			 * obj->import_attach is created as part of dma_buf_attach.
-			 * Re-apply the dma_map_attr in this case to be in sync
-			 * with iommu_map attrs during map_attachment callback.
-			 */
-			obj->import_attach->dma_map_attrs |= dma_map_attrs;
+			dma_buf_detach(dmabuf, obj->import_attach);
+			obj->import_attach = new_attach;
 			msm_obj->obj_dirty = false;
 			reattach = true;
 		}
