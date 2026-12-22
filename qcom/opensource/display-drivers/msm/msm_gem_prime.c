@@ -118,6 +118,7 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 	struct msm_drm_private *priv;
 	struct msm_kms *kms;
 	bool lazy_unmap = true;
+	bool cb_pending = false;
 	bool is_vmid_tvm = false, is_vmid_cp_pixel = false;
 	bool is_vmid_sec_display = false, is_vmid_cam_preview = false;
 	int *vmid_list, *perms_list;
@@ -204,15 +205,15 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 	}
 
 	/*
-	 * While transitioning from secure use-cases, the secure/non-secure
-	 * context bank might still not be attached back, while the
-	 * prime_fd_to_handle call is made for the next frame. Attach those
-	 * buffers to default drm device and reattaching with the correct
-	 * context-bank will be handled in msm_gem_delayed_import.
+	 * During a secure transition the context bank may still be detached.
+	 * Keep a temporary attachment without mapping through the default DRM
+	 * device. A NULL sgt lets msm_gem_get_iova_locked() reattach and map
+	 * the buffer on the correct context bank at commit time.
 	 */
 	if (!attach_dev) {
-		DRM_DEBUG("attaching dma buf with default drm device\n");
+		DRM_DEBUG("context bank unavailable, deferring DMA mapping\n");
 		attach_dev = dev->dev;
+		cb_pending = true;
 	}
 
 	attach = dma_buf_attach(dma_buf, attach_dev);
@@ -235,20 +236,20 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 	 * avoid map_attachment for S2-only buffers and TVM buffers as it needs to be mapped
 	 * after the SID switch scm_call and will be handled during msm_gem_get_dma_addr
 	 */
-	if (!is_vmid_tvm && !is_vmid_cam_preview && !is_vmid_sec_display) {
+	if (!cb_pending && !is_vmid_tvm && !is_vmid_cam_preview && !is_vmid_sec_display) {
 		sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
 		if (IS_ERR(sgt)) {
 			ret = PTR_ERR(sgt);
 			DRM_ERROR("dma_buf_map_attachment failure, err=%d\n", ret);
 			goto fail_detach;
 		}
-	} else {
+	} else if (!cb_pending) {
 		DRM_DEBUG("deferring dma_buf_map_attachment; tvm:%d, sec_cam:%d, sec_disp:%d\n",
 				is_vmid_tvm, is_vmid_cam_preview, is_vmid_sec_display);
 	}
 
 	/*
-	 * If importing a NULL sg table (i.e. for uncached buffers),
+	 * If importing a NULL sg table for a deferred mapping,
 	 * create a drm gem object with only the dma buf attachment.
 	 */
 	obj = dev->driver->gem_prime_import_sg_table(dev, attach, sgt);
