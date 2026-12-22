@@ -72,6 +72,7 @@
 
 #ifdef MI_DISPLAY_MODIFY
 #include "mi_dsi_display.h"
+#include "mi_panel_id.h"
 #endif
 
 /* defines for secure channel call */
@@ -705,6 +706,33 @@ static int sde_kms_prepare_secure_transition(struct msm_kms *kms,
 			smmu_state->transition_error = false;
 			goto no_ops;
 		}
+
+#ifdef MI_DISPLAY_MODIFY
+		/*
+		 * On manet the previous frame can still read a secure FB after
+		 * the retire fence signals. Finish TX before handing its SIDs
+		 * to the direct camera preview.
+		 */
+		if ((ops & SDE_KMS_OPS_SECURE_STATE_CHANGE) &&
+		    smmu_state->state == DETACH_SEC_REQ &&
+		    smmu_state->secure_level == SDE_DRM_SEC_NON_SEC &&
+		    mi_get_panel_id_by_disp_id(MI_DISP_PRIMARY) == N11U_PANEL_PA) {
+			struct sde_plane_state *old;
+			int j;
+
+			for_each_old_plane_in_state(state, plane, plane_state, j) {
+				if (plane_state->crtc != crtc || !plane_state->fb)
+					continue;
+
+				old = to_sde_plane_state(plane_state);
+				if (sde_plane_get_property(old, PLANE_PROP_FB_TRANSLATION_MODE) ==
+				    SDE_DRM_FB_SEC) {
+					ops |= SDE_KMS_OPS_WAIT_FOR_TX_DONE;
+					break;
+				}
+			}
+		}
+#endif
 
 		SDE_DEBUG("%d:secure operations(%x) started on state:%pK\n",
 				crtc->base.id, ops, crtc->state);
