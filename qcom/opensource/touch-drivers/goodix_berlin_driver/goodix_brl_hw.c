@@ -478,24 +478,150 @@ static int brl_send_cmd(struct goodix_ts_core *cd,
 }
 
 #if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
-/* GT9916R takes a 240/480 Hz selector followed by a zero byte. */
-int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high)
+/*
+ * GT9916R 05.80.02.89 maps config group 0x23 to volatile RAM. C1
+ * acknowledges without starting its timer unless bit 1 is set. Both
+ * stock profiles contain a 480 Hz first slot with that bit clear.
+ * Leave the scan periods (group 0x20), flash and the ISP image alone.
+ */
+#define MANET_REPORT_GROUP	0x15a40
+#define MANET_REPORT_GATE	BIT(1)
+#define MANET_REPORT_ACTIVE	0x170af
+#define MANET_REPORT_PERIOD	0x15fe4	/* gp (0x166c5) - 0x6e1 */
+#define MANET_REPORT_HZ		480
+
+static const u8 manet_report_group[] = { 0x14, 0xe0, 0x01, 0, 0, 0, 0, 0 };
+
+static bool manet_report_supported(struct goodix_ts_core *cd)
+{
+	static const u8 pid[8] = "9916R";
+	static const u8 vid[] = { 0x05, 0x80, 0x02, 0x89 };
+	const struct goodix_fw_version *fw = &cd->fw_version;
+	struct goodix_ic_config *cfg = cd->ic_configs[CONFIG_TYPE_NORMAL];
+	u32 id = cd->ic_info.version.config_id;
+
+	/* The offsets below are specific to these two 64-byte-header images. */
+	return cd->bus->ic_type == IC_TYPE_BERLIN_D &&
+		!memcmp(fw->patch_pid, pid, sizeof(pid)) &&
+		!memcmp(fw->patch_vid, vid, sizeof(vid)) &&
+		(id == 0x658bd1e7 || id == 0x658ce230) &&
+		cfg && cfg->len == 1462 && goodix_get_file_config_id(cfg->data) == id &&
+		!checksum_cmp(cfg->data, 64, CHECKSUM_MODE_U8_LE) &&
+		!checksum_cmp(cfg->data + 64, cfg->len - 64, CHECKSUM_MODE_U16_LE) &&
+		cfg->data[0x294] == 10 && cfg->data[0x295] == 0x23 &&
+		!memcmp(cfg->data + 0x296, manet_report_group, sizeof(manet_report_group));
+}
+
+static int manet_report_gate(struct goodix_ts_core *cd, bool enable)
+{
+	u8 group[sizeof(manet_report_group)], original;
+	u8 value = manet_report_group[0] | (enable ? MANET_REPORT_GATE : 0);
+	int ret;
+
+	ret = cd->hw_ops->read(cd, MANET_REPORT_GROUP, group, sizeof(group));
+	if (ret)
+		return ret;
+
+	/* A reset reloads the original group. Never adopt another writer's bit. */
+	original = group[0];
+	if (cd->report_gate_owned)
+		group[0] &= ~MANET_REPORT_GATE;
+	if (memcmp(group, manet_report_group, sizeof(group))) {
+		ts_err("unexpected Manet report group: %*ph", (int)sizeof(group), group);
+		return -EOPNOTSUPP;
+	}
+
+	if (original == value) {
+		cd->report_gate_owned = enable;
+		return 0;
+	}
+
+	/* Keep ownership on an uncertain write so a later request can undo it. */
+	cd->report_gate_owned = true;
+	ret = cd->hw_ops->write(cd, MANET_REPORT_GROUP, &value, 1);
+	if (ret)
+		return ret;
+	ret = cd->hw_ops->read(cd, MANET_REPORT_GROUP, group, 1);
+	if (ret)
+		return ret;
+	if (group[0] != value)
+		return -EIO;
+	cd->report_gate_owned = enable;
+	return 0;
+}
+
+static int manet_report_command(struct goodix_ts_core *cd, bool high)
 {
 	struct goodix_ts_cmd cmd = {
 		.cmd = 0xc1, .len = 6, .data = { high, 0 },
 	};
+	__le16 period;
+	u8 active;
 	int ret;
+
+	ret = cd->hw_ops->send_cmd(cd, &cmd);
+	if (ret)
+		return ret;
+	ret = cd->hw_ops->read(cd, MANET_REPORT_ACTIVE, &active, sizeof(active));
+	if (ret)
+		return ret;
+	if (active != high) {
+		ts_err("Manet C1 requested %u, active %u", high, active);
+		return -EIO;
+	}
+	if (!high) {
+		cd->high_report_rate = false;
+		return 0;
+	}
+
+	ret = cd->hw_ops->read(cd, MANET_REPORT_PERIOD, (u8 *)&period, sizeof(period));
+	if (ret)
+		return ret;
+	if (le16_to_cpu(period) != USEC_PER_SEC / MANET_REPORT_HZ) {
+		ts_err("unexpected Manet timer period: %u us", le16_to_cpu(period));
+		return -EIO;
+	}
+	ts_info("Manet C1 active, timer period %u us", le16_to_cpu(period));
+	return 0;
+}
+
+int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high)
+{
+	int ret, rollback;
 
 	lockdep_assert_held(&cd->report_lock);
 	if (!of_device_is_compatible(cd->bus->dev->of_node, "xiaomi,manet-spi"))
 		return -ENODEV;
-
-	ret = cd->hw_ops->send_cmd(cd, &cmd);
-	if (!ret) {
-		cd->high_report_rate = high;
-		cd->restore_high_report_rate = high;
+	if (!manet_report_supported(cd)) {
+		ts_err("unsupported Manet report profile 0x%x", cd->ic_info.version.config_id);
+		return -EOPNOTSUPP;
 	}
-	return ret;
+
+	if (high) {
+		ret = manet_report_gate(cd, true);
+		if (!ret)
+			ret = manet_report_command(cd, true);
+		if (ret && cd->report_gate_owned) {
+			/* Stop the timer before closing its command gate. */
+			rollback = manet_report_command(cd, false);
+			if (!rollback)
+				rollback = manet_report_gate(cd, false);
+			if (rollback)
+				ts_err("Manet report rollback failed: %d", rollback);
+		}
+	} else {
+		ret = manet_report_command(cd, false);
+		if (!ret && cd->report_gate_owned)
+			ret = manet_report_gate(cd, false);
+	}
+
+	if (ret) {
+		ts_err("Manet report switch to %u failed: %d", high, ret);
+		return ret;
+	}
+	cd->high_report_rate = high;
+	cd->restore_high_report_rate = high;
+	return 0;
 }
 
 int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
@@ -524,10 +650,10 @@ int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
 		}
 	}
 	pr_info_once("[GTP-INF] manet coordinate commands 90 00 and 91 81 acknowledged\n");
-	if (cd->restore_high_report_rate) {
-		ret = goodix_manet_set_report_rate(cd, true);
+	if (cd->restore_high_report_rate || cd->report_gate_owned) {
+		ret = goodix_manet_set_report_rate(cd, cd->restore_high_report_rate);
 		if (ret)
-			ts_err("failed to restore 480 Hz reporting: %d", ret);
+			ts_err("failed to restore Manet reporting: %d", ret);
 	}
 out:
 	mutex_unlock(&cd->report_lock);

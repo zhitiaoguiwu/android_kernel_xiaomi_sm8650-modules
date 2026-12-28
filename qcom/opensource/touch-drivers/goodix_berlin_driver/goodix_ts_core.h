@@ -513,6 +513,7 @@ struct goodix_ts_core {
 	struct mutex fod_lock;
 	/* Take report_lock after fod_lock when both are required. */
 	struct mutex report_lock;
+	bool report_gate_owned;
 	bool high_report_rate;
 	bool restore_high_report_rate;
 	struct completion bus_resumed;

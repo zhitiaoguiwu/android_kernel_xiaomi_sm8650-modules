@@ -368,13 +368,19 @@ static ssize_t chip_info_show(struct device  *dev,
 }
 
 #if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+static bool goodix_manet_report_asleep(struct goodix_ts_core *cd)
+{
+	lockdep_assert_held(&cd->fod_lock);
+	return cd->panel_suspended || atomic_read(&cd->suspended) ||
+		!completion_done(&cd->bus_resumed);
+}
+
 static int goodix_manet_check_active(struct goodix_ts_core *cd)
 {
 	lockdep_assert_held(&cd->fod_lock);
 	if (cd->removing || cd->init_stage != CORE_INIT_STAGE2)
 		return -ENODEV;
-	if (cd->panel_suspended || atomic_read(&cd->suspended) ||
-	    !completion_done(&cd->bus_resumed) || !atomic_read(&cd->irq_enabled))
+	if (goodix_manet_report_asleep(cd) || !atomic_read(&cd->irq_enabled))
 		return -EBUSY;
 	return 0;
 }
@@ -836,9 +842,13 @@ static ssize_t switch_report_rate_show(struct device *dev,
 	struct goodix_ts_core *cd = dev_get_drvdata(dev);
 	bool high;
 
+	mutex_lock(&cd->fod_lock);
 	mutex_lock(&cd->report_lock);
-	high = cd->high_report_rate;
+	/* While asleep expose the queued preference, otherwise the verified mode. */
+	high = goodix_manet_report_asleep(cd) ?
+		cd->restore_high_report_rate : cd->high_report_rate;
 	mutex_unlock(&cd->report_lock);
+	mutex_unlock(&cd->fod_lock);
 	return sysfs_emit(buf, "%u\n", high);
 }
 
@@ -857,8 +867,15 @@ static ssize_t switch_report_rate_store(struct device *dev,
 	mutex_lock(&cd->fod_lock);
 	mutex_lock(&cd->report_lock);
 	ret = goodix_manet_check_active(cd);
-	if (!ret && (cd->high_report_rate != high || cd->restore_high_report_rate != high))
+	if (ret == -EBUSY && goodix_manet_report_asleep(cd)) {
+		/* Last write wins. Do not disturb the gesture engine or wake SPI. */
+		cd->restore_high_report_rate = high;
+		ret = 0;
+	} else if (!ret && (cd->high_report_rate != high ||
+			    cd->restore_high_report_rate != high ||
+			    cd->report_gate_owned != high)) {
 		ret = goodix_manet_set_report_rate(cd, high);
+	}
 	mutex_unlock(&cd->report_lock);
 	mutex_unlock(&cd->fod_lock);
 
@@ -3242,6 +3259,14 @@ static int goodix_manet_pm_resume(struct device *dev)
 				goodix_ts_resume_panel(cd);
 		} else {
 			goodix_manet_sync_mode(cd);
+#ifndef CONFIG_ARCH_QTI_VM
+			/* A bus-only suspend skips panel reset and coordinate setup. */
+			mutex_lock(&cd->report_lock);
+			if (!goodix_manet_check_active(cd) &&
+			    cd->high_report_rate != cd->restore_high_report_rate)
+				goodix_manet_set_report_rate(cd, cd->restore_high_report_rate);
+			mutex_unlock(&cd->report_lock);
+#endif
 		}
 	}
 	mutex_unlock(&cd->fod_lock);
