@@ -39,6 +39,10 @@
 #include "sde_vbif.h"
 #include "sde_plane.h"
 #include "sde_color_processing.h"
+#ifdef MI_DISPLAY_MODIFY
+#include "mi_dsi_display.h"
+#include "mi_panel_id.h"
+#endif
 
 #define SDE_DEBUG_PLANE(pl, fmt, ...) SDE_DEBUG("plane%d " fmt,\
 		(pl) ? (pl)->base.base.id : -1, ##__VA_ARGS__)
@@ -756,6 +760,41 @@ static int _sde_plane_get_aspace(
 	return 0;
 }
 
+#ifdef MI_DISPLAY_MODIFY
+static void _sde_plane_deferred_fb_error(struct sde_plane *psde,
+		struct sde_plane_state *pstate, struct msm_gem_address_space *aspace,
+		struct drm_framebuffer *fb, int ret)
+{
+	struct sde_kms *kms = _sde_plane_get_kms(&psde->base);
+	struct drm_crtc *crtc = pstate->base.crtc;
+	u32 ns = 0, sec = 0, direct = 0;
+	int rc;
+
+	if (mi_get_panel_id_by_disp_id(MI_DISP_PRIMARY) != N11U_PANEL_PA)
+		return;
+
+	/*
+	 * The old address may no longer be valid after a secure handoff.
+	 * Fill this plane at flush, and restore its full configuration on
+	 * the next update, even if only its framebuffer changed.
+	 */
+	psde->is_error = true;
+
+	if (!kms || !crtc)
+		return;
+
+	rc = sde_crtc_find_plane_fb_modes(crtc, &ns, &sec, &direct);
+	pr_err_ratelimited("manet defer-fb plane=%u fb=%u %ux%u ret=%d mode=%u attached=%d cached=%d dev=%d smmu=%u->%u transition=%u err=%u refs=%d modes=%d ns=%u sec=%u direct=%u\n",
+		psde->base.base.id, fb->base.id, fb->width, fb->height, ret,
+		(u32)sde_plane_get_property(pstate, PLANE_PROP_FB_TRANSLATION_MODE),
+		aspace->domain_attached, pstate->aspace == aspace,
+		!!msm_gem_get_aspace_device(aspace), kms->smmu_state.prev_state,
+		kms->smmu_state.state, kms->smmu_state.transition_type,
+		kms->smmu_state.transition_error, atomic_read(&kms->detach_sec_cb),
+		rc, ns, sec, direct);
+}
+#endif
+
 static inline void _sde_plane_set_scanout(struct drm_plane *plane,
 		struct sde_plane_state *pstate,
 		struct sde_hw_pipe_cfg *pipe_cfg,
@@ -795,6 +834,9 @@ static inline void _sde_plane_set_scanout(struct drm_plane *plane,
 		SDE_EVT32(DRMID(plane), psde->pipe, aspace->domain_attached);
 		ret = msm_framebuffer_prepare(fb, pstate->aspace);
 		if (ret) {
+#ifdef MI_DISPLAY_MODIFY
+			_sde_plane_deferred_fb_error(psde, pstate, aspace, fb, ret);
+#endif
 			SDE_ERROR_PLANE(psde,
 				"failed to prepare framebuffer %d\n", ret);
 			return;
@@ -2911,10 +2953,22 @@ void sde_plane_flush(struct drm_plane *plane)
 	 * These updates have to be done immediately before the plane flush
 	 * timing, and may not be moved to the atomic_update/mode_set functions.
 	 */
-	if (psde->is_error)
-		/* force white frame with 100% alpha pipe output on error */
-		_sde_plane_color_fill(psde, 0xFFFFFF, 0xFF);
-	else if (psde->color_fill & SDE_PLANE_COLOR_FILL_FLAG)
+	if (psde->is_error) {
+		u32 color = 0xFFFFFF;
+
+#ifdef MI_DISPLAY_MODIFY
+		if (pstate->defer_prepare_fb &&
+		    mi_get_panel_id_by_disp_id(MI_DISP_PRIMARY) == N11U_PANEL_PA) {
+			/*
+			 * Request a full update only after sde_plane_restore()
+			 * has run, so it cannot retry the failed map this frame.
+			 */
+			psde->revalidate = true;
+			color = 0;
+		}
+#endif
+		_sde_plane_color_fill(psde, color, 0xFF);
+	} else if (psde->color_fill & SDE_PLANE_COLOR_FILL_FLAG)
 		/* force 100% alpha */
 		_sde_plane_color_fill(psde, psde->color_fill, 0xFF);
 	else if (psde->pipe_hw && pstate->csc_ptr && psde->pipe_hw->ops.setup_csc)
