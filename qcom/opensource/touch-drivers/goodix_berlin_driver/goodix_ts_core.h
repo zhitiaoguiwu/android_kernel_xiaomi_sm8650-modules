@@ -511,6 +511,10 @@ struct goodix_ts_core {
 #ifdef CONFIG_TARGET_PRODUCT_MANET
 	struct task_struct *init_thread;
 	struct mutex fod_lock;
+	/* Take report_lock after fod_lock when both are required. */
+	struct mutex report_lock;
+	bool high_report_rate;
+	bool restore_high_report_rate;
 	struct completion bus_resumed;
 	struct notifier_block fod_notifier;
 	bool fod_registered;
@@ -575,6 +579,7 @@ int goodix_manet_read_gesture(struct goodix_ts_core *cd,
 
 #if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
 int goodix_manet_set_coord_mode(struct goodix_ts_core *cd);
+int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high);
 #else
 static inline int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
 {

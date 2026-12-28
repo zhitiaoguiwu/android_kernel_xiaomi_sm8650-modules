@@ -478,6 +478,26 @@ static int brl_send_cmd(struct goodix_ts_core *cd,
 }
 
 #if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+/* GT9916R takes a 240/480 Hz selector followed by a zero byte. */
+int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high)
+{
+	struct goodix_ts_cmd cmd = {
+		.cmd = 0xc1, .len = 6, .data = { high, 0 },
+	};
+	int ret;
+
+	lockdep_assert_held(&cd->report_lock);
+	if (!of_device_is_compatible(cd->bus->dev->of_node, "xiaomi,manet-spi"))
+		return -ENODEV;
+
+	ret = cd->hw_ops->send_cmd(cd, &cmd);
+	if (!ret) {
+		cd->high_report_rate = high;
+		cd->restore_high_report_rate = high;
+	}
+	return ret;
+}
+
 int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
 {
 	/* GT9916R goodix_htc_enable(0), with manet's report mode 3. */
@@ -486,22 +506,32 @@ int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
 		{ .cmd = 0x91, .len = 5, .data = { 0x81 } },
 	};
 	size_t i;
-	int ret;
+	int ret = 0;
 
 	if (!of_device_is_compatible(cd->bus->dev->of_node, "xiaomi,manet-spi"))
 		return 0;
 
+	mutex_lock(&cd->report_lock);
+	/* Keep the preference even if restoring coordinate mode or 480 Hz fails. */
+	cd->high_report_rate = false;
 	/* brl_send_cmd waits for CMD_ACK_OK before returning success. */
 	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
 		ret = cd->hw_ops->send_cmd(cd, &cmds[i]);
 		if (ret) {
 			ts_err("manet coordinate command %02x %02x failed: %d",
 			       cmds[i].cmd, cmds[i].data[0], ret);
-			return ret;
+			goto out;
 		}
 	}
 	pr_info_once("[GTP-INF] manet coordinate commands 90 00 and 91 81 acknowledged\n");
-	return 0;
+	if (cd->restore_high_report_rate) {
+		ret = goodix_manet_set_report_rate(cd, true);
+		if (ret)
+			ts_err("failed to restore 480 Hz reporting: %d", ret);
+	}
+out:
+	mutex_unlock(&cd->report_lock);
+	return ret;
 }
 #endif
 

@@ -367,6 +367,19 @@ static ssize_t chip_info_show(struct device  *dev,
 	return cnt;
 }
 
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+static int goodix_manet_check_active(struct goodix_ts_core *cd)
+{
+	lockdep_assert_held(&cd->fod_lock);
+	if (cd->removing || cd->init_stage != CORE_INIT_STAGE2)
+		return -ENODEV;
+	if (cd->panel_suspended || atomic_read(&cd->suspended) ||
+	    !completion_done(&cd->bus_resumed) || !atomic_read(&cd->irq_enabled))
+		return -EBUSY;
+	return 0;
+}
+#endif
+
 /* reset chip */
 static ssize_t goodix_ts_reset_store(struct device *dev,
 				     struct device_attribute *attr,
@@ -378,8 +391,25 @@ static ssize_t goodix_ts_reset_store(struct device *dev,
 
 	if (!buf || count <= 0)
 		return -EINVAL;
-	if (buf[0] != '0')
-		hw_ops->reset(core_data, GOODIX_NORMAL_RESET_DELAY_MS);
+	if (buf[0] == '0')
+		return count;
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+	if (of_device_is_compatible(core_data->bus->dev->of_node, "xiaomi,manet-spi")) {
+		int ret;
+
+		mutex_lock(&core_data->fod_lock);
+		ret = goodix_manet_check_active(core_data);
+		if (!ret)
+			ret = hw_ops->reset(core_data, GOODIX_NORMAL_RESET_DELAY_MS);
+		if (!ret)
+			ret = goodix_manet_set_coord_mode(core_data);
+		mutex_unlock(&core_data->fod_lock);
+		if (ret)
+			return ret;
+		return count;
+	}
+#endif
+	hw_ops->reset(core_data, GOODIX_NORMAL_RESET_DELAY_MS);
 	return count;
 }
 
@@ -799,7 +829,61 @@ static DEVICE_ATTR(esd_info, 0664,
 static DEVICE_ATTR(debug_log, 0664,
 		goodix_ts_debug_log_show, goodix_ts_debug_log_store);
 
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+static ssize_t switch_report_rate_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct goodix_ts_core *cd = dev_get_drvdata(dev);
+	bool high;
+
+	mutex_lock(&cd->report_lock);
+	high = cd->high_report_rate;
+	mutex_unlock(&cd->report_lock);
+	return sysfs_emit(buf, "%u\n", high);
+}
+
+static ssize_t switch_report_rate_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct goodix_ts_core *cd = dev_get_drvdata(dev);
+	bool high;
+	int ret;
+
+	if ((count != 1 && (count != 2 || buf[1] != '\n')) ||
+	    (buf[0] != '0' && buf[0] != '1'))
+		return -EINVAL;
+	high = buf[0] == '1';
+
+	mutex_lock(&cd->fod_lock);
+	mutex_lock(&cd->report_lock);
+	ret = goodix_manet_check_active(cd);
+	if (!ret && (cd->high_report_rate != high || cd->restore_high_report_rate != high))
+		ret = goodix_manet_set_report_rate(cd, high);
+	mutex_unlock(&cd->report_lock);
+	mutex_unlock(&cd->fod_lock);
+
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_RW(switch_report_rate);
+
+static umode_t goodix_manet_attr_visible(struct kobject *kobj,
+					struct attribute *attr, int index)
+{
+	struct goodix_ts_core *cd = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (attr == &dev_attr_switch_report_rate.attr &&
+	    !of_device_is_compatible(cd->bus->dev->of_node, "xiaomi,manet-spi"))
+		return 0;
+	return attr->mode;
+}
+#endif
+
 static struct attribute *sysfs_attrs[] = {
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+	&dev_attr_switch_report_rate.attr,
+#endif
 	&dev_attr_driver_info.attr,
 	&dev_attr_chip_info.attr,
 	&dev_attr_reset.attr,
@@ -814,6 +898,9 @@ static struct attribute *sysfs_attrs[] = {
 
 static const struct attribute_group sysfs_group = {
 	.attrs = sysfs_attrs,
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+	.is_visible = goodix_manet_attr_visible,
+#endif
 };
 
 static int goodix_ts_sysfs_init(struct goodix_ts_core *core_data)
@@ -1915,6 +2002,15 @@ static void goodix_ts_esd_work(struct work_struct *work)
 	if (!hw_ops->esd_check)
 		return;
 
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+	/* Suspend cancels this work synchronously while holding fod_lock. */
+	if (!mutex_trylock(&cd->fod_lock))
+		goto exit;
+	if (goodix_manet_check_active(cd)) {
+		mutex_unlock(&cd->fod_lock);
+		goto exit;
+	}
+#endif
 	ret = hw_ops->esd_check(cd);
 	if (ret) {
 		ts_err("esd check failed");
@@ -1923,6 +2019,9 @@ static void goodix_ts_esd_work(struct work_struct *work)
 		if (!goodix_ts_power_on(cd))
 			goodix_manet_set_coord_mode(cd);
 	}
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+	mutex_unlock(&cd->fod_lock);
+#endif
 
 exit:
 	ts_esd->irq_status = false;
@@ -2358,7 +2457,14 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
 	ts_info("notify event type 0x%x", (unsigned int)action);
 	switch (action) {
 	case NOTIFY_FWUPDATE_START:
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+		/* Drain any report-rate write before the ISP takes the bus. */
+		mutex_lock(&cd->report_lock);
+#endif
 		hw_ops->irq_enable(cd, 0);
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+		mutex_unlock(&cd->report_lock);
+#endif
 		break;
 	case NOTIFY_FWUPDATE_SUCCESS:
 	case NOTIFY_FWUPDATE_FAILED:
@@ -2937,6 +3043,7 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	core_data->bus = bus_interface;
 #ifdef CONFIG_TARGET_PRODUCT_MANET
 	mutex_init(&core_data->fod_lock);
+	mutex_init(&core_data->report_lock);
 	init_completion(&core_data->bus_resumed);
 	complete_all(&core_data->bus_resumed);
 #endif
