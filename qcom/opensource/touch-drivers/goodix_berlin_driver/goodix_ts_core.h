@@ -488,6 +488,14 @@ struct goodix_ic_config {
 };
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
+enum manet_report_action {
+	MANET_REPORT_IDLE,
+	MANET_REPORT_APPLY,
+	MANET_REPORT_VERIFY,
+	MANET_REPORT_RETRY,
+	MANET_REPORT_CONFIRM,
+};
+
 struct goodix_manet_gesture_event {
 	u16 key;
 	bool pressed;
@@ -513,6 +521,8 @@ struct goodix_ts_core {
 	struct mutex fod_lock;
 	/* Take report_lock after fod_lock when both are required. */
 	struct mutex report_lock;
+	struct delayed_work report_work;
+	enum manet_report_action report_action;
 	bool report_gate_owned;
 	bool high_report_rate;
 	bool restore_high_report_rate;
@@ -580,7 +590,8 @@ int goodix_manet_read_gesture(struct goodix_ts_core *cd,
 
 #if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
 int goodix_manet_set_coord_mode(struct goodix_ts_core *cd);
-int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high);
+int goodix_manet_verify_high_rate(struct goodix_ts_core *cd);
+int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high, bool live);
 #else
 static inline int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
 {

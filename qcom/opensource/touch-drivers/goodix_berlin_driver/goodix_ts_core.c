@@ -836,6 +836,92 @@ static DEVICE_ATTR(debug_log, 0664,
 		goodix_ts_debug_log_show, goodix_ts_debug_log_store);
 
 #if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+/* All live requests run under fod_lock -> report_lock, like the IRQ path. */
+static int goodix_manet_apply_report(struct goodix_ts_core *cd, bool high, bool retry)
+{
+	int ret;
+
+	lockdep_assert_held(&cd->fod_lock);
+	lockdep_assert_held(&cd->report_lock);
+	cd->report_action = MANET_REPORT_IDLE;
+	cancel_delayed_work(&cd->report_work);
+
+	if (cd->high_report_rate == high && cd->report_gate_owned == high) {
+		/* A same-value write must still catch loss of the volatile gate. */
+		ret = high ? goodix_manet_verify_high_rate(cd) : 0;
+		if (!ret) {
+			cd->restore_high_report_rate = high;
+			return 0;
+		}
+		if (ret != -ESTALE)
+			return ret;
+		cd->high_report_rate = false;
+	}
+
+	/*
+	 * C1 clears the firmware's contact history on both enable and
+	 * disable. The last up event will queue us, without polling or
+	 * holding the IRQ thread while the finger is down.
+	 */
+	if (test_bit(BTN_TOUCH, cd->input_dev->key) || cd->fod_pressed) {
+		cd->restore_high_report_rate = high;
+		cd->report_action = retry ? MANET_REPORT_RETRY : MANET_REPORT_APPLY;
+		ts_info("Manet report switch to %u deferred until release", high);
+		return 0;
+	}
+
+	ret = goodix_manet_set_report_rate(cd, high, true);
+	if (ret)
+		return ret;
+	ts_info("Manet report switch to %u applied", high);
+	if (high) {
+		cd->report_action = retry ? MANET_REPORT_CONFIRM : MANET_REPORT_VERIFY;
+		mod_delayed_work(system_wq, &cd->report_work, msecs_to_jiffies(40));
+	}
+	return 0;
+}
+
+static void goodix_manet_report_work(struct work_struct *work)
+{
+	struct goodix_ts_core *cd = container_of(to_delayed_work(work),
+						struct goodix_ts_core, report_work);
+	enum manet_report_action action;
+	int ret;
+
+	mutex_lock(&cd->fod_lock);
+	mutex_lock(&cd->report_lock);
+	action = cd->report_action;
+	/* A newer request may have rearmed this work while we waited. */
+	if (action == MANET_REPORT_IDLE || delayed_work_pending(&cd->report_work) ||
+	    goodix_manet_check_active(cd))
+		goto out;
+
+	cd->report_action = MANET_REPORT_IDLE;
+	if (action == MANET_REPORT_VERIFY || action == MANET_REPORT_CONFIRM) {
+		ret = goodix_manet_verify_high_rate(cd);
+		if (!ret) {
+			ts_info("Manet C1 timer recheck passed");
+			goto out;
+		}
+		if (ret == -ESTALE)
+			cd->high_report_rate = false;
+		if (ret != -ESTALE || action == MANET_REPORT_CONFIRM) {
+			ts_err("Manet C1 timer recheck failed: %d", ret);
+			goto out;
+		}
+		ts_info("Manet C1 timer state lost, retrying once");
+		action = MANET_REPORT_RETRY;
+	}
+
+	ret = goodix_manet_apply_report(cd, cd->restore_high_report_rate,
+					action == MANET_REPORT_RETRY);
+	if (ret)
+		ts_err("Manet deferred report switch failed: %d", ret);
+out:
+	mutex_unlock(&cd->report_lock);
+	mutex_unlock(&cd->fod_lock);
+}
+
 static ssize_t switch_report_rate_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
@@ -871,10 +957,8 @@ static ssize_t switch_report_rate_store(struct device *dev,
 		/* Last write wins. Do not disturb the gesture engine or wake SPI. */
 		cd->restore_high_report_rate = high;
 		ret = 0;
-	} else if (!ret && (cd->high_report_rate != high ||
-			    cd->restore_high_report_rate != high ||
-			    cd->report_gate_owned != high)) {
-		ret = goodix_manet_set_report_rate(cd, high);
+	} else if (!ret) {
+		ret = goodix_manet_apply_report(cd, high, false);
 	}
 	mutex_unlock(&cd->report_lock);
 	mutex_unlock(&cd->fod_lock);
@@ -1681,6 +1765,16 @@ static irqreturn_t goodix_ts_threadirq_func(int irq, void *data)
 			goodix_ts_report_finger(core_data->input_dev,
 					&ts_event->touch_data,
 					&core_data->board_data);
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+			if (!ts_event->touch_data.touch_num) {
+				mutex_lock(&core_data->report_lock);
+				if (core_data->report_action == MANET_REPORT_APPLY ||
+				    core_data->report_action == MANET_REPORT_RETRY)
+					schedule_delayed_work(&core_data->report_work,
+							      msecs_to_jiffies(10));
+				mutex_unlock(&core_data->report_lock);
+			}
+#endif
 		}
 		if (core_data->board_data.pen_enable &&
 				ts_event->event_type == EVENT_PEN) {
@@ -2185,6 +2279,10 @@ static int goodix_ts_suspend_panel(struct goodix_ts_core *core_data)
 
 	ts_info("Suspend start");
 	atomic_set(&core_data->suspended, 1);
+#if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+	/* The reset on panel resume consumes the latest preference. */
+	cancel_delayed_work(&core_data->report_work);
+#endif
 	/* disable irq */
 	hw_ops->irq_enable(core_data, false);
 
@@ -3061,6 +3159,9 @@ static int goodix_ts_probe(struct platform_device *pdev)
 #ifdef CONFIG_TARGET_PRODUCT_MANET
 	mutex_init(&core_data->fod_lock);
 	mutex_init(&core_data->report_lock);
+#ifndef CONFIG_ARCH_QTI_VM
+	INIT_DELAYED_WORK(&core_data->report_work, goodix_manet_report_work);
+#endif
 	init_completion(&core_data->bus_resumed);
 	complete_all(&core_data->bus_resumed);
 #endif
@@ -3189,6 +3290,9 @@ static int goodix_ts_remove(struct platform_device *pdev)
 	core_data->removing = true;
 	complete_all(&core_data->bus_resumed);
 	mutex_unlock(&core_data->fod_lock);
+#ifndef CONFIG_ARCH_QTI_VM
+	cancel_delayed_work_sync(&core_data->report_work);
+#endif
 	if (core_data->init_thread) {
 		kthread_stop(core_data->init_thread);
 		put_task_struct(core_data->init_thread);
@@ -3241,6 +3345,9 @@ static int goodix_manet_pm_suspend(struct device *dev)
 
 	mutex_lock(&cd->fod_lock);
 	reinit_completion(&cd->bus_resumed);
+#ifndef CONFIG_ARCH_QTI_VM
+	cancel_delayed_work(&cd->report_work);
+#endif
 	mutex_unlock(&cd->fod_lock);
 	return 0;
 }
@@ -3263,8 +3370,9 @@ static int goodix_manet_pm_resume(struct device *dev)
 			/* A bus-only suspend skips panel reset and coordinate setup. */
 			mutex_lock(&cd->report_lock);
 			if (!goodix_manet_check_active(cd) &&
-			    cd->high_report_rate != cd->restore_high_report_rate)
-				goodix_manet_set_report_rate(cd, cd->restore_high_report_rate);
+			    (cd->high_report_rate != cd->restore_high_report_rate ||
+			     cd->report_action != MANET_REPORT_IDLE))
+				goodix_manet_apply_report(cd, cd->restore_high_report_rate, false);
 			mutex_unlock(&cd->report_lock);
 #endif
 		}

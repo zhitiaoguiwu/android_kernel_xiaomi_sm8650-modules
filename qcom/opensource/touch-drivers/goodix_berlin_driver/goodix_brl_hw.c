@@ -15,6 +15,7 @@
   * General Public License for more details.
   *
   */
+#include <linux/iopoll.h>
 #include "goodix_ts_core.h"
 
 /* berlin_A SPI mode setting */
@@ -426,7 +427,7 @@ static int brl_write(struct goodix_ts_core *cd, unsigned int addr,
 #define CMD_ACK_OK               0x80
 
 #define GOODIX_CMD_RETRY 6
-static int brl_send_cmd(struct goodix_ts_core *cd,
+static int brl_send_cmd_ack(struct goodix_ts_core *cd,
 	struct goodix_ts_cmd *cmd)
 {
 	int ret, retry, i;
@@ -458,10 +459,8 @@ static int brl_send_cmd(struct goodix_ts_core *cd,
 			}
 			ts_debug("cmd ack data %*ph",
 				 (int)sizeof(cmd_ack), cmd_ack.buf);
-			if (cmd_ack.ack == CMD_ACK_OK) {
-				msleep(40); // wait for cmd response
+			if (cmd_ack.ack == CMD_ACK_OK)
 				return 0;
-			}
 			if (cmd_ack.ack == CMD_ACK_BUSY ||
 				cmd_ack.ack == 0x00) {
 				usleep_range(1000, 1100);
@@ -477,6 +476,15 @@ static int brl_send_cmd(struct goodix_ts_core *cd,
 	return -EINVAL;
 }
 
+static int brl_send_cmd(struct goodix_ts_core *cd, struct goodix_ts_cmd *cmd)
+{
+	int ret = brl_send_cmd_ack(cd, cmd);
+
+	if (!ret)
+		msleep(40); /* wait for cmd response */
+	return ret;
+}
+
 #if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
 /*
  * GT9916R 05.80.02.89 maps config group 0x23 to volatile RAM. C1
@@ -489,6 +497,7 @@ static int brl_send_cmd(struct goodix_ts_core *cd,
 #define MANET_REPORT_ACTIVE	0x170af
 #define MANET_REPORT_PERIOD	0x15fe4	/* gp (0x166c5) - 0x6e1 */
 #define MANET_REPORT_HZ		480
+#define MANET_C1_DONE		0x80
 
 static const u8 manet_report_group[] = { 0x14, 0xe0, 0x01, 0, 0, 0, 0, 0 };
 
@@ -550,42 +559,93 @@ static int manet_report_gate(struct goodix_ts_core *cd, bool enable)
 	return 0;
 }
 
-static int manet_report_command(struct goodix_ts_core *cd, bool high)
+static int manet_report_timer(struct goodix_ts_core *cd, bool high)
 {
-	struct goodix_ts_cmd cmd = {
-		.cmd = 0xc1, .len = 6, .data = { high, 0 },
-	};
 	__le16 period;
 	u8 active;
 	int ret;
 
-	ret = cd->hw_ops->send_cmd(cd, &cmd);
-	if (ret)
-		return ret;
 	ret = cd->hw_ops->read(cd, MANET_REPORT_ACTIVE, &active, sizeof(active));
 	if (ret)
 		return ret;
 	if (active != high) {
 		ts_err("Manet C1 requested %u, active %u", high, active);
-		return -EIO;
+		return -ESTALE;
 	}
-	if (!high) {
-		cd->high_report_rate = false;
+	if (!high)
 		return 0;
-	}
 
 	ret = cd->hw_ops->read(cd, MANET_REPORT_PERIOD, (u8 *)&period, sizeof(period));
 	if (ret)
 		return ret;
 	if (le16_to_cpu(period) != USEC_PER_SEC / MANET_REPORT_HZ) {
 		ts_err("unexpected Manet timer period: %u us", le16_to_cpu(period));
-		return -EIO;
+		return -ESTALE;
 	}
-	ts_info("Manet C1 active, timer period %u us", le16_to_cpu(period));
 	return 0;
 }
 
-int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high)
+int goodix_manet_verify_high_rate(struct goodix_ts_core *cd)
+{
+	u8 gate;
+	int ret;
+
+	lockdep_assert_held(&cd->report_lock);
+	if (!cd->report_gate_owned || !manet_report_supported(cd))
+		return -EOPNOTSUPP;
+	ret = cd->hw_ops->read(cd, MANET_REPORT_GROUP, &gate, sizeof(gate));
+	if (ret)
+		return ret;
+	if (gate != (manet_report_group[0] | MANET_REPORT_GATE))
+		return -ESTALE;
+	return manet_report_timer(cd, true);
+}
+
+static int manet_send_live_c1(struct goodix_ts_core *cd, struct goodix_ts_cmd *cmd)
+{
+	u8 state;
+	int ret, err;
+
+	/*
+	 * ACK only means queued. C1 writes state 0x80 after updating the
+	 * timer. Poll that byte instead of stalling the IRQ thread for the
+	 * generic 40 ms response delay while the caller holds fod_lock.
+	 */
+	ret = brl_send_cmd_ack(cd, cmd);
+	if (ret)
+		return ret;
+	ret = read_poll_timeout(cd->hw_ops->read, err, err || state == MANET_C1_DONE,
+				1000, 40000, false, cd, cd->ic_info.misc.cmd_addr,
+				&state, sizeof(state));
+	if (err)
+		return err;
+	if (ret)
+		ts_err("Manet C1 completion timeout, state %02x", state);
+	return ret;
+}
+
+static int manet_report_command(struct goodix_ts_core *cd, bool high, bool live)
+{
+	struct goodix_ts_cmd cmd = {
+		.cmd = 0xc1, .len = 6, .data = { high, 0 },
+	};
+	int ret;
+
+	/* Preserve the original settling delay during reset and resume. */
+	ret = live ? manet_send_live_c1(cd, &cmd) : cd->hw_ops->send_cmd(cd, &cmd);
+	if (ret)
+		return ret;
+	ret = manet_report_timer(cd, high);
+	if (ret)
+		return ret;
+	if (!high)
+		cd->high_report_rate = false;
+	else
+		ts_info("Manet C1 active, timer period %ld us", USEC_PER_SEC / MANET_REPORT_HZ);
+	return 0;
+}
+
+int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high, bool live)
 {
 	int ret, rollback;
 
@@ -600,17 +660,17 @@ int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high)
 	if (high) {
 		ret = manet_report_gate(cd, true);
 		if (!ret)
-			ret = manet_report_command(cd, true);
-		if (ret && cd->report_gate_owned) {
+			ret = manet_report_command(cd, true, live);
+		if (ret && ret != -EOPNOTSUPP && cd->report_gate_owned) {
 			/* Stop the timer before closing its command gate. */
-			rollback = manet_report_command(cd, false);
+			rollback = manet_report_command(cd, false, live);
 			if (!rollback)
 				rollback = manet_report_gate(cd, false);
 			if (rollback)
 				ts_err("Manet report rollback failed: %d", rollback);
 		}
 	} else {
-		ret = manet_report_command(cd, false);
+		ret = manet_report_command(cd, false, live);
 		if (!ret && cd->report_gate_owned)
 			ret = manet_report_gate(cd, false);
 	}
@@ -638,6 +698,9 @@ int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
 		return 0;
 
 	mutex_lock(&cd->report_lock);
+	/* Reset/config reload supersedes a queued live switch or check. */
+	cd->report_action = MANET_REPORT_IDLE;
+	cancel_delayed_work(&cd->report_work);
 	/* Keep the preference even if restoring coordinate mode or 480 Hz fails. */
 	cd->high_report_rate = false;
 	/* brl_send_cmd waits for CMD_ACK_OK before returning success. */
@@ -651,7 +714,7 @@ int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
 	}
 	pr_info_once("[GTP-INF] manet coordinate commands 90 00 and 91 81 acknowledged\n");
 	if (cd->restore_high_report_rate || cd->report_gate_owned) {
-		ret = goodix_manet_set_report_rate(cd, cd->restore_high_report_rate);
+		ret = goodix_manet_set_report_rate(cd, cd->restore_high_report_rate, false);
 		if (ret)
 			ts_err("failed to restore Manet reporting: %d", ret);
 	}
