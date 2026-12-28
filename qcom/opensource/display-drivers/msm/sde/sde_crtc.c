@@ -50,6 +50,8 @@
 #include "sde_vm.h"
 
 #ifdef MI_DISPLAY_MODIFY
+#include <drm/mi_disp.h>
+#include "mi_panel_id.h"
 #include "mi_sde_crtc.h"
 #endif
 
@@ -5818,9 +5820,25 @@ static int _sde_crtc_check_secure_state_smmu_translation(struct drm_crtc *crtc,
 	int is_video_mode = false;
 
 	drm_for_each_encoder_mask(encoder, crtc->dev, state->encoder_mask) {
-		if (sde_encoder_is_dsi_display(encoder))
-			is_video_mode |= sde_encoder_check_curr_mode(encoder,
-						MSM_DISPLAY_VIDEO_MODE);
+		if (!sde_encoder_is_dsi_display(encoder))
+			continue;
+
+#ifdef MI_DISPLAY_MODIFY
+		/*
+		 * Direct camera scanout detaches the secure context bank
+		 * before plane update, invalidating even a prepared secure
+		 * IOVA. Reject the mix at atomic check so the compositor
+		 * can choose another layout during TEST_ONLY.
+		 */
+		if (fb_sec && fb_sec_dir &&
+		    mi_get_panel_id_by_disp_id(MI_DISP_PRIMARY) == N11U_PANEL_PA) {
+			pr_err_ratelimited("manet crtc%d incompatible secure planes ns=%d sec=%d direct=%d\n",
+					   DRMID(crtc), fb_ns, fb_sec, fb_sec_dir);
+			return -EINVAL;
+		}
+#endif
+
+		is_video_mode |= sde_encoder_check_curr_mode(encoder, MSM_DISPLAY_VIDEO_MODE);
 	}
 
 	/*
