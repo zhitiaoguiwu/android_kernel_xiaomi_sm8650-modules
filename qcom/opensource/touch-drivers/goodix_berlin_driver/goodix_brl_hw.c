@@ -495,7 +495,9 @@ static int brl_send_cmd(struct goodix_ts_core *cd, struct goodix_ts_cmd *cmd)
 #define MANET_REPORT_GROUP	0x15a40
 #define MANET_REPORT_GATE	BIT(1)
 #define MANET_REPORT_ACTIVE	0x170af
+#define MANET_REPORT_SAVED	0x15fe2	/* gp - 0x6e3 */
 #define MANET_REPORT_PERIOD	0x15fe4	/* gp (0x166c5) - 0x6e1 */
+#define MANET_PERIOD_OFFSET	(MANET_REPORT_PERIOD - MANET_REPORT_SAVED)
 #define MANET_REPORT_HZ		480
 #define MANET_CMD_ADDR		0x10174
 #define MANET_C1_DONE		0x80
@@ -523,25 +525,67 @@ static bool manet_report_supported(struct goodix_ts_core *cd)
 		!memcmp(cfg->data + 0x296, manet_report_group, sizeof(manet_report_group));
 }
 
+static int manet_exit_idle(struct goodix_ts_core *cd)
+{
+	struct goodix_ts_cmd cmd = {
+		.cmd = 0x9f, .len = 5, .data = { 0 },
+	};
+
+	if (cd->panel_suspended || atomic_read(&cd->suspended) ||
+	    !completion_done(&cd->bus_resumed) || cd->removing ||
+	    cd->fod_pressed || (cd->input_dev && test_bit(BTN_TOUCH, cd->input_dev->key)))
+		return -EBUSY;
+
+	/*
+	 * Stock goodix_htc_enter_idle({0, 0, 0}). On 05.80.02.89 the
+	 * 0x7e7c handler sets a one-shot activity flag (0x170a1), consumed
+	 * at 0x21392/0x214a4 to restart the normal idle timeout. It leaves
+	 * the automatic idle policy intact. Unlike C1 there is no DONE
+	 * store here. Require fresh RAM data after the mailbox ACK.
+	 */
+	return brl_send_cmd_ack(cd, &cmd);
+}
+
+/* Only for report RAM blocks which must contain a nonzero value. */
+static int manet_read_report_ram(struct goodix_ts_core *cd, u32 addr, u8 *data, size_t len)
+{
+	/* A nonzero saved flag alone does not validate the timer period. */
+	size_t offset = addr == MANET_REPORT_SAVED ? MANET_PERIOD_OFFSET : 0;
+	bool woke = false;
+	int i, ret;
+
+	/* Give the controller up to nine 2 ms intervals to leave idle. */
+	for (i = 0; i < GOODIX_RETRY_10; i++) {
+		if (i)
+			usleep_range(2000, 2100);
+		ret = cd->hw_ops->read(cd, addr, data, len);
+		if (!ret && !memchr_inv(data, 0xff, len))
+			ret = -EIO;
+		if (ret) {
+			if (i + 1 >= GOODIX_RETRY_3)
+				return ret;
+			continue;
+		}
+		if (memchr_inv(data + offset, 0, len - offset))
+			return 0;
+		if (!woke) {
+			ts_debug("Manet empty report RAM at %#x, requesting idle exit", addr);
+			ret = manet_exit_idle(cd);
+			if (ret)
+				return ret;
+			woke = true;
+		}
+	}
+	ts_err("Manet report RAM still empty at %#x after idle exit", addr);
+	return -ENODATA;
+}
+
 static int manet_read_report_group(struct goodix_ts_core *cd, u8 *gate)
 {
 	u8 group[sizeof(manet_report_group)];
-	int i, ret;
+	int ret;
 
-	/* SPI can succeed with an empty payload while the panel is idle. */
-	for (i = 0; i < GOODIX_RETRY_3; i++) {
-		if (i)
-			usleep_range(2000, 2100);
-		ret = cd->hw_ops->read(cd, MANET_REPORT_GROUP, group, sizeof(group));
-		if (ret)
-			continue;
-		if (!memchr_inv(group, 0, sizeof(group)))
-			ret = -ENODATA;
-		else if (!memchr_inv(group, 0xff, sizeof(group)))
-			ret = -EIO;
-		else
-			break;
-	}
+	ret = manet_read_report_ram(cd, MANET_REPORT_GROUP, group, sizeof(group));
 	if (ret)
 		return ret;
 
@@ -585,25 +629,39 @@ static int manet_report_gate(struct goodix_ts_core *cd, bool enable)
 
 static int manet_report_timer(struct goodix_ts_core *cd, bool high)
 {
-	__le16 period;
+	u8 timer[MANET_PERIOD_OFFSET + sizeof(__le16)];
+	u16 period;
 	u8 active;
 	int ret;
 
-	ret = cd->hw_ops->read(cd, MANET_REPORT_ACTIVE, &active, sizeof(active));
+	/*
+	 * C1 mirrors active at 0x83b2. OFF preserves the period, so an
+	 * empty SPI response cannot confirm a previously running timer
+	 * stopped. Reset and rollback can precede the first successful ON.
+	 */
+	if (high || cd->high_report_rate) {
+		ret = manet_read_report_ram(cd, MANET_REPORT_SAVED, timer, sizeof(timer));
+		if (ret)
+			return ret;
+		period = get_unaligned_le16(timer + MANET_PERIOD_OFFSET);
+		if (timer[0] != high || period != USEC_PER_SEC / MANET_REPORT_HZ) {
+			ts_err("Manet C1 requested %u, saved %u, period %u us",
+			       high, timer[0], period);
+			return -ESTALE;
+		}
+	}
+	if (high) {
+		ret = manet_read_report_ram(cd, MANET_REPORT_ACTIVE, &active, sizeof(active));
+		/* A persistent zero contradicts the verified saved enable bit. */
+		if (ret == -ENODATA)
+			return -ESTALE;
+	} else {
+		ret = cd->hw_ops->read(cd, MANET_REPORT_ACTIVE, &active, sizeof(active));
+	}
 	if (ret)
 		return ret;
 	if (active != high) {
 		ts_err("Manet C1 requested %u, active %u", high, active);
-		return -ESTALE;
-	}
-	if (!high)
-		return 0;
-
-	ret = cd->hw_ops->read(cd, MANET_REPORT_PERIOD, (u8 *)&period, sizeof(period));
-	if (ret)
-		return ret;
-	if (le16_to_cpu(period) != USEC_PER_SEC / MANET_REPORT_HZ) {
-		ts_err("unexpected Manet timer period: %u us", le16_to_cpu(period));
 		return -ESTALE;
 	}
 	return 0;
@@ -683,18 +741,6 @@ int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high, bool live
 
 	if (high) {
 		ret = manet_report_gate(cd, true);
-		if (ret == -ENODATA && !cd->report_gate_owned) {
-			/*
-			 * Stock starts with a C1 write to the command mailbox.
-			 * On 05.80.02.89 C1 OFF with the gate clear goes
-			 * straight to DONE (firmware 0x8344 -> 0x7be2). Use that
-			 * handshake once, then require a fresh, exact group match.
-			 * Never infer the RAM contents from the config file.
-			 */
-			ret = manet_report_command(cd, false, true);
-			if (!ret)
-				ret = manet_report_gate(cd, true);
-		}
 		if (!ret)
 			ret = manet_report_command(cd, true, live);
 		if (ret && ret != -EOPNOTSUPP && cd->report_gate_owned) {

@@ -894,6 +894,30 @@ static int goodix_manet_apply_report(struct goodix_ts_core *cd, bool high, bool 
 	return 0;
 }
 
+/*
+ * Retry once outside the IRQ critical section. A live sysfs request can
+ * hit the same idle RAM window as a switch deferred until finger-up.
+ * Never retry an unrecognised firmware profile or configuration.
+ */
+static bool goodix_manet_retry_report(struct goodix_ts_core *cd,
+				      enum manet_report_action action, bool high, int err)
+{
+	lockdep_assert_held(&cd->fod_lock);
+	lockdep_assert_held(&cd->report_lock);
+	if (action != MANET_REPORT_APPLY && action != MANET_REPORT_VERIFY)
+		return false;
+	if (err != -EIO && err != -ENODATA && err != -ETIMEDOUT &&
+	    err != -EBUSY && err != -EAGAIN && err != -ESTALE)
+		return false;
+
+	cd->restore_high_report_rate = high;
+	cd->report_action = action == MANET_REPORT_APPLY ?
+			    MANET_REPORT_RETRY : MANET_REPORT_CONFIRM;
+	mod_delayed_work(system_wq, &cd->report_work, msecs_to_jiffies(40));
+	ts_info("Manet report action %u to %u failed (%d), retry queued", action, high, err);
+	return true;
+}
+
 static void goodix_manet_report_work(struct work_struct *work)
 {
 	struct goodix_ts_core *cd = container_of(to_delayed_work(work),
@@ -933,15 +957,8 @@ static void goodix_manet_report_work(struct work_struct *work)
 	if (!ret)
 		goto out;
 failed:
-	/* Retry a transient bus failure once, without blocking a new request. */
-	if ((action == MANET_REPORT_APPLY || action == MANET_REPORT_VERIFY) &&
-	    (ret == -EIO || ret == -ENODATA || ret == -ETIMEDOUT ||
-	     ret == -EBUSY || ret == -EAGAIN || ret == -ESTALE)) {
-		cd->report_action = action == MANET_REPORT_APPLY ?
-				MANET_REPORT_RETRY : MANET_REPORT_CONFIRM;
-		mod_delayed_work(system_wq, &cd->report_work, msecs_to_jiffies(40));
+	if (goodix_manet_retry_report(cd, action, cd->restore_high_report_rate, ret))
 		goto out;
-	}
 	ts_err("Manet deferred report action %u failed: %d", action, ret);
 	goodix_manet_report_failed(cd);
 out:
@@ -957,7 +974,7 @@ static ssize_t switch_report_rate_show(struct device *dev,
 
 	mutex_lock(&cd->fod_lock);
 	mutex_lock(&cd->report_lock);
-	/* Show accepted requests during sleep or until release, then verified state. */
+	/* Expose queued targets during sleep, finger-down or retry, then verified state. */
 	high = (goodix_manet_report_asleep(cd) || cd->report_action == MANET_REPORT_APPLY ||
 		cd->report_action == MANET_REPORT_RETRY) ?
 		cd->restore_high_report_rate : cd->high_report_rate;
@@ -989,6 +1006,8 @@ static ssize_t switch_report_rate_store(struct device *dev,
 		ret = 0;
 	} else if (!ret) {
 		ret = goodix_manet_apply_report(cd, high, false);
+		if (ret && goodix_manet_retry_report(cd, MANET_REPORT_APPLY, high, ret))
+			ret = 0;
 		if (ret)
 			goodix_manet_report_failed(cd);
 	}
