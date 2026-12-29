@@ -497,6 +497,7 @@ static int brl_send_cmd(struct goodix_ts_core *cd, struct goodix_ts_cmd *cmd)
 #define MANET_REPORT_ACTIVE	0x170af
 #define MANET_REPORT_PERIOD	0x15fe4	/* gp (0x166c5) - 0x6e1 */
 #define MANET_REPORT_HZ		480
+#define MANET_CMD_ADDR		0x10174
 #define MANET_C1_DONE		0x80
 
 static const u8 manet_report_group[] = { 0x14, 0xe0, 0x01, 0, 0, 0, 0, 0 };
@@ -511,6 +512,7 @@ static bool manet_report_supported(struct goodix_ts_core *cd)
 
 	/* The offsets below are specific to these two 64-byte-header images. */
 	return cd->bus->ic_type == IC_TYPE_BERLIN_D &&
+		cd->ic_info.misc.cmd_addr == MANET_CMD_ADDR &&
 		!memcmp(fw->patch_pid, pid, sizeof(pid)) &&
 		!memcmp(fw->patch_vid, vid, sizeof(vid)) &&
 		(id == 0x658bd1e7 || id == 0x658ce230) &&
@@ -521,25 +523,47 @@ static bool manet_report_supported(struct goodix_ts_core *cd)
 		!memcmp(cfg->data + 0x296, manet_report_group, sizeof(manet_report_group));
 }
 
-static int manet_report_gate(struct goodix_ts_core *cd, bool enable)
+static int manet_read_report_group(struct goodix_ts_core *cd, u8 *gate)
 {
-	u8 group[sizeof(manet_report_group)], original;
-	u8 value = manet_report_group[0] | (enable ? MANET_REPORT_GATE : 0);
-	int ret;
+	u8 group[sizeof(manet_report_group)];
+	int i, ret;
 
-	ret = cd->hw_ops->read(cd, MANET_REPORT_GROUP, group, sizeof(group));
+	/* SPI can succeed with an empty payload while the panel is idle. */
+	for (i = 0; i < GOODIX_RETRY_3; i++) {
+		if (i)
+			usleep_range(2000, 2100);
+		ret = cd->hw_ops->read(cd, MANET_REPORT_GROUP, group, sizeof(group));
+		if (ret)
+			continue;
+		if (!memchr_inv(group, 0, sizeof(group)))
+			ret = -ENODATA;
+		else if (!memchr_inv(group, 0xff, sizeof(group)))
+			ret = -EIO;
+		else
+			break;
+	}
 	if (ret)
 		return ret;
 
 	/* A reset reloads the original group. Never adopt another writer's bit. */
-	original = group[0];
+	*gate = group[0];
 	if (cd->report_gate_owned)
 		group[0] &= ~MANET_REPORT_GATE;
 	if (memcmp(group, manet_report_group, sizeof(group))) {
 		ts_err("unexpected Manet report group: %*ph", (int)sizeof(group), group);
 		return -EOPNOTSUPP;
 	}
+	return 0;
+}
 
+static int manet_report_gate(struct goodix_ts_core *cd, bool enable)
+{
+	u8 original, value = manet_report_group[0] | (enable ? MANET_REPORT_GATE : 0);
+	int ret;
+
+	ret = manet_read_report_group(cd, &original);
+	if (ret)
+		return ret;
 	if (original == value) {
 		cd->report_gate_owned = enable;
 		return 0;
@@ -550,10 +574,10 @@ static int manet_report_gate(struct goodix_ts_core *cd, bool enable)
 	ret = cd->hw_ops->write(cd, MANET_REPORT_GROUP, &value, 1);
 	if (ret)
 		return ret;
-	ret = cd->hw_ops->read(cd, MANET_REPORT_GROUP, group, 1);
+	ret = manet_read_report_group(cd, &original);
 	if (ret)
 		return ret;
-	if (group[0] != value)
+	if (original != value)
 		return -EIO;
 	cd->report_gate_owned = enable;
 	return 0;
@@ -593,7 +617,7 @@ int goodix_manet_verify_high_rate(struct goodix_ts_core *cd)
 	lockdep_assert_held(&cd->report_lock);
 	if (!cd->report_gate_owned || !manet_report_supported(cd))
 		return -EOPNOTSUPP;
-	ret = cd->hw_ops->read(cd, MANET_REPORT_GROUP, &gate, sizeof(gate));
+	ret = manet_read_report_group(cd, &gate);
 	if (ret)
 		return ret;
 	if (gate != (manet_report_group[0] | MANET_REPORT_GATE))
@@ -659,6 +683,18 @@ int goodix_manet_set_report_rate(struct goodix_ts_core *cd, bool high, bool live
 
 	if (high) {
 		ret = manet_report_gate(cd, true);
+		if (ret == -ENODATA && !cd->report_gate_owned) {
+			/*
+			 * Stock starts with a C1 write to the command mailbox.
+			 * On 05.80.02.89 C1 OFF with the gate clear goes
+			 * straight to DONE (firmware 0x8344 -> 0x7be2). Use that
+			 * handshake once, then require a fresh, exact group match.
+			 * Never infer the RAM contents from the config file.
+			 */
+			ret = manet_report_command(cd, false, true);
+			if (!ret)
+				ret = manet_report_gate(cd, true);
+		}
 		if (!ret)
 			ret = manet_report_command(cd, true, live);
 		if (ret && ret != -EOPNOTSUPP && cd->report_gate_owned) {
@@ -701,7 +737,7 @@ int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
 	/* Reset/config reload supersedes a queued live switch or check. */
 	cd->report_action = MANET_REPORT_IDLE;
 	cancel_delayed_work(&cd->report_work);
-	/* Keep the preference even if restoring coordinate mode or 480 Hz fails. */
+	/* Reset returns to the normal rate until C1 has been verified again. */
 	cd->high_report_rate = false;
 	/* brl_send_cmd waits for CMD_ACK_OK before returning success. */
 	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
@@ -719,6 +755,8 @@ int goodix_manet_set_coord_mode(struct goodix_ts_core *cd)
 			ts_err("failed to restore Manet reporting: %d", ret);
 	}
 out:
+	if (ret && (cd->restore_high_report_rate || cd->report_gate_owned))
+		goodix_manet_report_failed(cd);
 	mutex_unlock(&cd->report_lock);
 	return ret;
 }

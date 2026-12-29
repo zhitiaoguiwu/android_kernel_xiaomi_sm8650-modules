@@ -31,6 +31,7 @@
 #include "goodix_ts_core.h"
 
 #ifdef CONFIG_TARGET_PRODUCT_MANET
+#include <linux/kobject.h>
 #include <linux/pm_wakeup.h>
 #include <linux/sched/task.h>
 #include "xiaomi_touch.h"
@@ -836,6 +837,18 @@ static DEVICE_ATTR(debug_log, 0664,
 		goodix_ts_debug_log_show, goodix_ts_debug_log_store);
 
 #if defined(CONFIG_TARGET_PRODUCT_MANET) && !defined(CONFIG_ARCH_QTI_VM)
+void goodix_manet_report_failed(struct goodix_ts_core *cd)
+{
+	char *envp[2] = { "MANET_REPORT_FAILED=1", NULL };
+
+	lockdep_assert_held(&cd->report_lock);
+	cd->report_action = MANET_REPORT_IDLE;
+	cancel_delayed_work(&cd->report_work);
+	cd->restore_high_report_rate = cd->high_report_rate;
+	/* A deferred sysfs write has already returned to userspace. */
+	kobject_uevent_env(&cd->pdev->dev.kobj, KOBJ_CHANGE, envp);
+}
+
 /* All live requests run under fod_lock -> report_lock, like the IRQ path. */
 static int goodix_manet_apply_report(struct goodix_ts_core *cd, bool high, bool retry)
 {
@@ -893,9 +906,12 @@ static void goodix_manet_report_work(struct work_struct *work)
 	action = cd->report_action;
 	/* A newer request may have rearmed this work while we waited. */
 	if (action == MANET_REPORT_IDLE || delayed_work_pending(&cd->report_work) ||
-	    goodix_manet_check_active(cd))
+	    cd->removing || goodix_manet_report_asleep(cd))
 		goto out;
 
+	ret = goodix_manet_check_active(cd);
+	if (ret)
+		goto failed;
 	cd->report_action = MANET_REPORT_IDLE;
 	if (action == MANET_REPORT_VERIFY || action == MANET_REPORT_CONFIRM) {
 		ret = goodix_manet_verify_high_rate(cd);
@@ -903,20 +919,31 @@ static void goodix_manet_report_work(struct work_struct *work)
 			ts_info("Manet C1 timer recheck passed");
 			goto out;
 		}
-		if (ret == -ESTALE)
-			cd->high_report_rate = false;
-		if (ret != -ESTALE || action == MANET_REPORT_CONFIRM) {
-			ts_err("Manet C1 timer recheck failed: %d", ret);
-			goto out;
-		}
+		if (ret != -ESTALE)
+			goto failed;
+		cd->high_report_rate = false;
+		if (action == MANET_REPORT_CONFIRM)
+			goto failed;
 		ts_info("Manet C1 timer state lost, retrying once");
 		action = MANET_REPORT_RETRY;
 	}
 
 	ret = goodix_manet_apply_report(cd, cd->restore_high_report_rate,
 					action == MANET_REPORT_RETRY);
-	if (ret)
-		ts_err("Manet deferred report switch failed: %d", ret);
+	if (!ret)
+		goto out;
+failed:
+	/* Retry a transient bus failure once, without blocking a new request. */
+	if ((action == MANET_REPORT_APPLY || action == MANET_REPORT_VERIFY) &&
+	    (ret == -EIO || ret == -ENODATA || ret == -ETIMEDOUT ||
+	     ret == -EBUSY || ret == -EAGAIN || ret == -ESTALE)) {
+		cd->report_action = action == MANET_REPORT_APPLY ?
+				MANET_REPORT_RETRY : MANET_REPORT_CONFIRM;
+		mod_delayed_work(system_wq, &cd->report_work, msecs_to_jiffies(40));
+		goto out;
+	}
+	ts_err("Manet deferred report action %u failed: %d", action, ret);
+	goodix_manet_report_failed(cd);
 out:
 	mutex_unlock(&cd->report_lock);
 	mutex_unlock(&cd->fod_lock);
@@ -930,8 +957,9 @@ static ssize_t switch_report_rate_show(struct device *dev,
 
 	mutex_lock(&cd->fod_lock);
 	mutex_lock(&cd->report_lock);
-	/* While asleep expose the queued preference, otherwise the verified mode. */
-	high = goodix_manet_report_asleep(cd) ?
+	/* Show accepted requests during sleep or until release, then verified state. */
+	high = (goodix_manet_report_asleep(cd) || cd->report_action == MANET_REPORT_APPLY ||
+		cd->report_action == MANET_REPORT_RETRY) ?
 		cd->restore_high_report_rate : cd->high_report_rate;
 	mutex_unlock(&cd->report_lock);
 	mutex_unlock(&cd->fod_lock);
@@ -955,10 +983,14 @@ static ssize_t switch_report_rate_store(struct device *dev,
 	ret = goodix_manet_check_active(cd);
 	if (ret == -EBUSY && goodix_manet_report_asleep(cd)) {
 		/* Last write wins. Do not disturb the gesture engine or wake SPI. */
+		cancel_delayed_work(&cd->report_work);
+		cd->report_action = MANET_REPORT_APPLY;
 		cd->restore_high_report_rate = high;
 		ret = 0;
 	} else if (!ret) {
 		ret = goodix_manet_apply_report(cd, high, false);
+		if (ret)
+			goodix_manet_report_failed(cd);
 	}
 	mutex_unlock(&cd->report_lock);
 	mutex_unlock(&cd->fod_lock);
@@ -3369,10 +3401,9 @@ static int goodix_manet_pm_resume(struct device *dev)
 #ifndef CONFIG_ARCH_QTI_VM
 			/* A bus-only suspend skips panel reset and coordinate setup. */
 			mutex_lock(&cd->report_lock);
-			if (!goodix_manet_check_active(cd) &&
-			    (cd->high_report_rate != cd->restore_high_report_rate ||
-			     cd->report_action != MANET_REPORT_IDLE))
-				goodix_manet_apply_report(cd, cd->restore_high_report_rate, false);
+			if (!goodix_manet_report_asleep(cd) &&
+			    cd->report_action != MANET_REPORT_IDLE)
+				mod_delayed_work(system_wq, &cd->report_work, 0);
 			mutex_unlock(&cd->report_lock);
 #endif
 		}
